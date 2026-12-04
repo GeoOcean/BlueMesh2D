@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest, macos-latest]
         # QGIS 3.34 LTR ships 3.9-3.12 depending on the platform
         python-version: ["3.9", "3.12"]
 
