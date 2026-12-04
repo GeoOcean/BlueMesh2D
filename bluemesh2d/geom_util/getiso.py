@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.interpolate import griddata
 from shapely.geometry import Polygon
+from shapely.strtree import STRtree
 
 
 def getiso(xpos, ypos, zdat, ilev, filt=0.0):
@@ -184,11 +185,19 @@ def getiso_polygon(x, y, z, zmax=None, grid_res=None):
 
     polygons.sort(key=lambda p: p.area, reverse=True)
 
-    final_polys = []
-    while polygons:
-        outer = polygons.pop(0)
-        holes = [p.exterior.coords for p in polygons if p.within(outer)]
-        polygons = [p for p in polygons if not p.within(outer)]
-        final_polys.append(Polygon(outer.exterior.coords, holes))
+    # rings alternate shell / hole with nesting depth: a ring inside an odd
+    # number of others is a hole of its smallest container, else a shell
+    # (query prepares its input, so ask each container for what it holds)
+    container, inside = STRtree(polygons).query(polygons, predicate="contains")
+    keep = inside != container
+    inside, container = inside[keep], container[keep]
+    depth = np.bincount(inside, minlength=len(polygons))
+    parent = np.full(len(polygons), -1)
+    np.maximum.at(parent, inside, container)  # sorted by area: last = smallest
 
-    return final_polys
+    holes = {}
+    for i in np.flatnonzero(depth % 2 == 1):
+        holes.setdefault(parent[i], []).append(polygons[i].exterior.coords)
+
+    return [Polygon(polygons[i].exterior.coords, holes.get(i, []))
+            for i in np.flatnonzero(depth % 2 == 0)]
