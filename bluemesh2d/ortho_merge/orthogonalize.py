@@ -2742,7 +2742,7 @@ def orthogonalize_tria_mesh(
     vert: np.ndarray,
     tria: np.ndarray,
     *,
-    cosphi_threshold: float = 0.45,
+    cosphi_threshold: float = 0.48,
     removesmalllinkstrsh: float = 0.1,
     buffer_layers: int = 2,
     max_global_iter: int = 8,

@@ -1332,7 +1332,7 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
              "smood: recovery step the merge starts at (0 = first recovery "
              "cycle)", 2, 0, 1000, integer=True, advanced=True)
         # TODO: expose the smood orthogonality threshold (max|cos phi|, library
-        # default 0.45) here. mesh_pslg() does not forward it yet: add an
+        # default 0.48) here. mesh_pslg() does not forward it yet: add an
         # argument that sets smood_opts["orthogonality_threshold"], then pass
         # it from the mesh_pslg() call in processAlgorithm.
         self.addParameter(QgsProcessingParameterEnum(
@@ -2079,7 +2079,7 @@ class GenerateMeshAlgorithm(_BaseAlg):
              "smood: recovery step the merge starts at (0 = first recovery "
              "cycle)", 2, 0, 1000, integer=True, advanced=True)
         # TODO: expose the smood orthogonality threshold (max|cos phi|, library
-        # default 0.45) here. mesh_pslg() does not forward it yet: add an
+        # default 0.48) here. mesh_pslg() does not forward it yet: add an
         # argument that sets smood_opts["orthogonality_threshold"], then pass
         # it from the mesh_pslg() call in processAlgorithm.
         self.addParameter(QgsProcessingParameterEnum(
