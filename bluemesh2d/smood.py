@@ -38,7 +38,7 @@ def _ortho_merge_pipeline(vert, conn, tria, tnum, opts, fixed=None):
     init_max_c = None
     init_n_small = None
     if do_log:
-        cosphi_threshold = float(opts.get("orthogonality_threshold", 0.49))
+        cosphi_threshold = float(opts.get("orthogonality_threshold", 0.45))
         removesmalllinkstrsh = smalllink_trsh
         tri_origin_face_id = np.arange(tria_in.shape[0], dtype=np.int64)
         quad_face_mask = np.zeros(tria_in.shape[0], dtype=bool)
@@ -80,7 +80,7 @@ def _ortho_merge_pipeline(vert, conn, tria, tnum, opts, fixed=None):
         tria_in,
         node_z=None,
         outer_iter_max=outer_iter_max,
-        cosphi_threshold=float(opts.get("orthogonality_threshold", 0.49)),
+        cosphi_threshold=float(opts.get("orthogonality_threshold", 0.45)),
         removesmalllinkstrsh=smalllink_trsh,
         buffer_layers=int(opts.get("buffer_layers", 2)),
         max_global_iter=int(
@@ -109,7 +109,7 @@ def _ortho_merge_pipeline(vert, conn, tria, tnum, opts, fixed=None):
 
     # Final snapshot (triangle proxy built from mixed faces).
     if do_log:
-        cosphi_threshold = float(opts.get("orthogonality_threshold", 0.49))
+        cosphi_threshold = float(opts.get("orthogonality_threshold", 0.45))
         removesmalllinkstrsh = smalllink_trsh
 
         from .ortho_merge.ortho_merge_iter import (
@@ -229,7 +229,7 @@ def _ortho_merge_pipeline(vert, conn, tria, tnum, opts, fixed=None):
 
         post_iter = int(opts.get("post_output_ortho_iter", 3))
         post_iter = max(1, post_iter)
-        cosphi_threshold = float(opts.get("orthogonality_threshold", 0.49))
+        cosphi_threshold = float(opts.get("orthogonality_threshold", 0.45))
         removesmalllinkstrsh = float(
             opts.get("smalllink_threshold", DEFAULT_SMALLLINK_THRESHOLD)
         )
@@ -305,7 +305,7 @@ def smood(
         - ``inner_iter`` : int, default ``4`` — inner iterations per cycle
         - ``ortho_factor`` : float, default ``0.5`` — ortho vs. smooth blend
         - ``relaxation`` : float, default ``0.75`` — coordinate update relaxation
-        - ``orthogonality_threshold`` : float, default ``0.49`` — max ``|cos φ|``
+        - ``orthogonality_threshold`` : float, default ``0.45`` — max ``|cos φ|``
         - ``smalllink_threshold`` : float, default ``0.11`` — small flow-link threshold
         - ``require_both_criteria`` : bool, default ``False`` — enforce dual criteria
         - ``enforce_output_dual_criteria`` : bool — post-pass on final triangles
@@ -474,7 +474,7 @@ def makeopt_smood(opts=None):
             raise TypeError("smood:incorrectInputClass - Incorrect input class.")
 
     if "orthogonality_threshold" not in opts:
-        opts["orthogonality_threshold"] = 0.49  # max|cosphi|
+        opts["orthogonality_threshold"] = 0.45  # max|cosphi|
     else:
         if not isinstance(opts["orthogonality_threshold"], (int, float)):
             raise TypeError("smood:incorrectInputClass - Incorrect input class.")
