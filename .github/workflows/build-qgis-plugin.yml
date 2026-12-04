@@ -3,7 +3,6 @@ name: Build QGIS Plugin Zip
 on:
   push:
     tags:
-      - "v*"
       - "qgis-v*"
   workflow_dispatch:
 
