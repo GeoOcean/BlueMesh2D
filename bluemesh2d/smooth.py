@@ -301,7 +301,7 @@ def smooth(
         more[indices] = False
         # more[ebad] = False
 
-        redo = np.zeros(vert.shape[0], dtype=int)
+        redo = np.full(vert.shape[0], -1, dtype=int)
         itop = np.count_nonzero(keep)
         iend = np.count_nonzero(less)
 
@@ -314,7 +314,7 @@ def smooth(
 
         ttmp = np.sort(tnew, axis=1)  # filter collapsed
         okay = np.all(np.diff(ttmp, axis=1) != 0, axis=1)
-        okay = okay & (ttmp[:, 0] > 0)
+        okay = okay & (ttmp[:, 0] >= 0)
         tnew = tnew[okay, :]
 
         nscr = triscr(vnew, tnew)
