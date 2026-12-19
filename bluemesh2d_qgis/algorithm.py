@@ -122,6 +122,14 @@ def _check_smood_deps(do_smood):
             "README.")
 
 
+def _workers_param(alg):
+    import os
+    _num(alg, "WORKERS",
+         "Parallel processes for meshing (1 = serial; Linux only, the domain "
+         "is split into strips meshed at the same time)",
+         1, 1, max(1, os.cpu_count() or 1), integer=True, advanced=True)
+
+
 def _num(alg, name, label, default, minv=-1e9, maxv=1e9, integer=False,
          advanced=False):
     p = QgsProcessingParameterNumber(
@@ -1262,6 +1270,7 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
     SMOOD_MERGE = "SMOOD_MERGE"
     SMOOD_REC_MERGE = "SMOOD_REC_MERGE"
     SMOOD_REC_MERGE_FROM = "SMOOD_REC_MERGE_FROM"
+    WORKERS = "WORKERS"
     INTERP_ORDER = "INTERP_ORDER"
     INVERT_Z = "INVERT_Z"
     NODATA_VALUE = "NODATA_VALUE"
@@ -1331,6 +1340,7 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
         _num(self, self.SMOOD_REC_MERGE_FROM,
              "smood: recovery step the merge starts at (0 = first recovery "
              "cycle)", 2, 0, 1000, integer=True, advanced=True)
+        _workers_param(self)
         self.addParameter(QgsProcessingParameterEnum(
             self.INTERP_ORDER, "Bathymetry interpolation",
             options=self._INTERP_OPTS, defaultValue=2))
@@ -1411,7 +1421,8 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
                 smood_recovery_merge=self.parameterAsBool(parameters, self.SMOOD_REC_MERGE, context),
                 smood_recovery_merge_from=self.parameterAsInt(parameters, self.SMOOD_REC_MERGE_FROM, context),
                 fixed_points=fixed_points,
-                feedback=fb)
+                feedback=fb,
+                workers=self.parameterAsInt(parameters, self.WORKERS, context))
             interp_idx = self.parameterAsEnum(parameters, self.INTERP_ORDER, context)
             export_ugrid(vert, tria, bathy.source(), utm_crs, out_path,
                          self._INTERP_VALS[interp_idx],
@@ -2009,6 +2020,7 @@ class GenerateMeshAlgorithm(_BaseAlg):
     SMOOD_MERGE = "SMOOD_MERGE"
     SMOOD_REC_MERGE = "SMOOD_REC_MERGE"
     SMOOD_REC_MERGE_FROM = "SMOOD_REC_MERGE_FROM"
+    WORKERS = "WORKERS"
     INTERP_ORDER = "INTERP_ORDER"
     OUTPUT = "OUTPUT"
 
@@ -2074,6 +2086,7 @@ class GenerateMeshAlgorithm(_BaseAlg):
         _num(self, self.SMOOD_REC_MERGE_FROM,
              "smood: recovery step the merge starts at (0 = first recovery "
              "cycle)", 2, 0, 1000, integer=True, advanced=True)
+        _workers_param(self)
         self.addParameter(QgsProcessingParameterEnum(
             self.INTERP_ORDER, "Bathymetry interpolation",
             options=self._INTERP_OPTS, defaultValue=2))
@@ -2120,6 +2133,7 @@ class GenerateMeshAlgorithm(_BaseAlg):
             smood_recovery_merge=self.parameterAsBool(parameters, self.SMOOD_REC_MERGE, context),
             smood_recovery_merge_from=self.parameterAsInt(parameters, self.SMOOD_REC_MERGE_FROM, context),
             interp_order=self._INTERP_VALS[interp_idx],
+            workers=self.parameterAsInt(parameters, self.WORKERS, context),
         )
 
         try:
