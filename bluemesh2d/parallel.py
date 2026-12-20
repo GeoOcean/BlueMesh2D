@@ -113,12 +113,20 @@ def _crossing_angle(edges, c):
 
 
 def _clearance(edges, prev, hv, c, fixed=None, hf=None):
-    """Smallest |x - c| / h over the outline vertices not on an edge crossing
-    x = c (and the fixed points), and half the gap / h between crossings."""
+    """Clearance of x = c in local sizes h, target 0.5: |x - c| / h for the
+    outline vertices next to a crossing edge and the fixed points, half of it
+    for the other outline vertices (a feature tip pointing at the cut needs a
+    full h, or the triangles between them are flat and smood bends the
+    coastline), and half the gap / h between crossings."""
     d0, d1 = edges[:, 0, 0] - c, edges[:, 1, 0] - c
     cross = d0 * d1 < 0
-    free = ~(cross | cross[prev])
-    cl = float((np.abs(d0[free]) / hv[free]).min()) if free.any() else np.inf
+    ends = cross | cross[prev]
+    nxt = np.empty_like(prev)
+    nxt[prev] = np.arange(len(prev))
+    near = ~ends & (ends[prev] | ends[nxt])
+    far = ~ends & ~near
+    r = np.abs(d0) / hv
+    cl = min(float(r[near].min()) if near.any() else np.inf, 0.5 * float(r[far].min()) if far.any() else np.inf)
     if fixed is not None and len(fixed):
         cl = min(cl, float((np.abs(fixed[:, 0] - c) / hf).min()))
     x = edges[cross]
