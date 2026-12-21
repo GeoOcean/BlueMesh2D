@@ -632,6 +632,8 @@ def load_hfun_raster(hfun_path):
     import rasterio
     from scipy.interpolate import RegularGridInterpolator
 
+    from .smooth_and_precomput import GridSizeFunction
+
     with bundled_raster_data_env(), rasterio.open(hfun_path) as src:
         H = src.read(1).astype(float)
         t = src.transform
@@ -644,14 +646,8 @@ def load_hfun_raster(hfun_path):
         ys, H = ys[::-1], H[::-1, :]
     interp = RegularGridInterpolator((ys, xs), H, method="linear",
                                      bounds_error=False, fill_value=None)
-    h_lo, h_hi = float(H.min()), float(H.max())
-
-    def hfuns(xy):
-        xy = np.atleast_2d(np.asarray(xy, dtype=float))
-        h = interp(np.column_stack([xy[:, 1], xy[:, 0]]))
-        np.clip(h, h_lo, h_hi, out=h)
-        return h
-
+    hfuns = GridSizeFunction(interp, float(H.min()), float(H.max()),
+                             scalar_for_1d=False)
     hfuns.bounds = bounds
     hfuns.crs_wkt = crs_wkt  # the working (UTM) CRS the grid lives in
     return hfuns

@@ -122,6 +122,34 @@ def _check_smood_deps(do_smood):
             "README.")
 
 
+def _workers_param(alg):
+    import os
+    _num(alg, "WORKERS",
+         "Parallel processes for meshing (1 = serial; the domain is split "
+         "into strips meshed at the same time)",
+         1, 1, max(1, os.cpu_count() or 1), integer=True, advanced=True)
+
+
+def _workers_kw(alg, parameters, context, target):
+    """``{"workers": n}`` for the library call ``target``; {} when serial.
+
+    Passed only above 1, so a bluemesh2d release without the parallel mode
+    still runs serial meshes; asking it for more processes is a clear error
+    instead of a TypeError.
+    """
+    import inspect
+
+    n = alg.parameterAsInt(parameters, alg.WORKERS, context)
+    if n <= 1:
+        return {}
+    if "workers" not in inspect.signature(target).parameters:
+        raise QgsProcessingException(
+            "Parallel meshing needs a BlueMesh2D library with the 'workers' "
+            "option, which the installed one lacks. Set the parallel "
+            "processes to 1, or install a newer library.")
+    return {"workers": n}
+
+
 def _num(alg, name, label, default, minv=-1e9, maxv=1e9, integer=False,
          advanced=False):
     p = QgsProcessingParameterNumber(
@@ -1262,6 +1290,7 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
     SMOOD_MERGE = "SMOOD_MERGE"
     SMOOD_REC_MERGE = "SMOOD_REC_MERGE"
     SMOOD_REC_MERGE_FROM = "SMOOD_REC_MERGE_FROM"
+    WORKERS = "WORKERS"
     INTERP_ORDER = "INTERP_ORDER"
     INVERT_Z = "INVERT_Z"
     NODATA_VALUE = "NODATA_VALUE"
@@ -1331,6 +1360,11 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
         _num(self, self.SMOOD_REC_MERGE_FROM,
              "smood: recovery step the merge starts at (0 = first recovery "
              "cycle)", 2, 0, 1000, integer=True, advanced=True)
+        _workers_param(self)
+        # TODO: expose the smood orthogonality threshold (max|cos phi|, library
+        # default 0.48) here. mesh_pslg() does not forward it yet: add an
+        # argument that sets smood_opts["orthogonality_threshold"], then pass
+        # it from the mesh_pslg() call in processAlgorithm.
         self.addParameter(QgsProcessingParameterEnum(
             self.INTERP_ORDER, "Bathymetry interpolation",
             options=self._INTERP_OPTS, defaultValue=2))
@@ -1411,7 +1445,8 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
                 smood_recovery_merge=self.parameterAsBool(parameters, self.SMOOD_REC_MERGE, context),
                 smood_recovery_merge_from=self.parameterAsInt(parameters, self.SMOOD_REC_MERGE_FROM, context),
                 fixed_points=fixed_points,
-                feedback=fb)
+                feedback=fb,
+                **_workers_kw(self, parameters, context, mesh_pslg))
             interp_idx = self.parameterAsEnum(parameters, self.INTERP_ORDER, context)
             export_ugrid(vert, tria, bathy.source(), utm_crs, out_path,
                          self._INTERP_VALS[interp_idx],
@@ -2009,6 +2044,7 @@ class GenerateMeshAlgorithm(_BaseAlg):
     SMOOD_MERGE = "SMOOD_MERGE"
     SMOOD_REC_MERGE = "SMOOD_REC_MERGE"
     SMOOD_REC_MERGE_FROM = "SMOOD_REC_MERGE_FROM"
+    WORKERS = "WORKERS"
     INTERP_ORDER = "INTERP_ORDER"
     OUTPUT = "OUTPUT"
 
@@ -2074,6 +2110,11 @@ class GenerateMeshAlgorithm(_BaseAlg):
         _num(self, self.SMOOD_REC_MERGE_FROM,
              "smood: recovery step the merge starts at (0 = first recovery "
              "cycle)", 2, 0, 1000, integer=True, advanced=True)
+        _workers_param(self)
+        # TODO: expose the smood orthogonality threshold (max|cos phi|, library
+        # default 0.48) here. mesh_pslg() does not forward it yet: add an
+        # argument that sets smood_opts["orthogonality_threshold"], then pass
+        # it from the mesh_pslg() call in processAlgorithm.
         self.addParameter(QgsProcessingParameterEnum(
             self.INTERP_ORDER, "Bathymetry interpolation",
             options=self._INTERP_OPTS, defaultValue=2))
@@ -2120,6 +2161,7 @@ class GenerateMeshAlgorithm(_BaseAlg):
             smood_recovery_merge=self.parameterAsBool(parameters, self.SMOOD_REC_MERGE, context),
             smood_recovery_merge_from=self.parameterAsInt(parameters, self.SMOOD_REC_MERGE_FROM, context),
             interp_order=self._INTERP_VALS[interp_idx],
+            **_workers_kw(self, parameters, context, MeshConfig),
         )
 
         try:

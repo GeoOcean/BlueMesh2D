@@ -73,7 +73,7 @@ def _locate_fixed(vert, fixed_points, feedback, tol=1e-6):
 def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
               do_smood=False, smood_merge_small_links=False,
               smood_recovery_merge=True, smood_recovery_merge_from=2,
-              fixed_points=None, feedback=None):
+              fixed_points=None, feedback=None, workers=1):
     """Refine a PSLG, then optionally smooth and/or smood it.
 
     Parameters
@@ -116,6 +116,13 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
         nodes are ignored (with a warning).
     feedback : object or None, optional
         Feedback sink, see :func:`extract_water_polygon`.
+    workers : int, optional
+        Number of processes. ``1`` (default) runs the serial pipeline. Above
+        1, the domain is meshed in parallel strips (see
+        :mod:`bluemesh2d.parallel`); when no worker process can be started,
+        the size function cannot be sent to spawned workers, the boundary is
+        not made of closed rings or the mesh is too small to split, it falls
+        back to the serial pipeline.
 
     Returns
     -------
@@ -156,6 +163,32 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
     _warn_if_mesh_too_big(node, edge, hfuns, feedback)
     feedback.setProgress(5)
 
+    smood_opts = {}
+    if smood_merge_small_links:
+        smood_opts["merge_small_links"] = True
+    if smood_recovery_merge:
+        smood_opts["recovery_merge_small_links"] = True
+        smood_opts["recovery_merge_from_iter"] = int(smood_recovery_merge_from)
+
+    if int(workers or 1) > 1:
+        from bluemesh2d.parallel import mesh_pslg_parallel, parallel_available
+        if do_smood and smood_dependencies():
+            raise RuntimeError(
+                "smood (orthogonalization) requires: " + ", ".join(smood_dependencies())
+                + ". Install it, or disable the smood option.")
+        if not parallel_available():
+            feedback.pushWarning("Parallel meshing found no Python interpreter to start worker processes "
+                                 "with; meshing serially.")
+        else:
+            out = mesh_pslg_parallel(node, edge, hfuns, int(workers), kind=kind, do_smooth=do_smooth,
+                                     do_smood=do_smood, smood_opts=smood_opts, fixed_points=fixed_points,
+                                     feedback=feedback)
+            if out is not None:
+                vert, tria = out
+                if fixed_points is not None:
+                    _locate_fixed(vert, fixed_points, feedback)
+                return vert, tria
+
     feedback.pushInfo(f"Refining mesh ({len(node)} boundary nodes, kind={kind}) ...")
     with contextlib.redirect_stdout(_LogWriter(feedback)):
         vert, etri, tria, tnum = refine(node, edge, [], {"kind": kind}, hfuns)
@@ -193,13 +226,9 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
                 + ". Install it, or disable the smood option.")
         feedback.pushInfo("Applying smood (orthogonalization) ...")
         from bluemesh2d.smood import smood
-        smood_opts = {}
         if smood_merge_small_links:
             feedback.pushInfo("smood: small-link merging enabled")
-            smood_opts["merge_small_links"] = True
         if smood_recovery_merge:
-            smood_opts["recovery_merge_small_links"] = True
-            smood_opts["recovery_merge_from_iter"] = int(smood_recovery_merge_from)
             feedback.pushInfo(
                 "smood: recovery merging enabled (from recovery="
                 f"{int(smood_recovery_merge_from)})")
