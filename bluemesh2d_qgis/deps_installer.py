@@ -681,7 +681,7 @@ def _bundled_numpy_version():
     for dist in distributions(name="numpy"):
         try:
             where = os.path.normcase(os.path.abspath(str(dist.locate_file(""))))
-        except Exception:
+        except (OSError, TypeError, ValueError, NotImplementedError):
             continue
         if not any(where == p or where.startswith(p + os.sep) for p in ours):
             return dist.version
