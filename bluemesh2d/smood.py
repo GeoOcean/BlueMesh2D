@@ -70,9 +70,17 @@ def _ortho_merge_pipeline(vert, conn, tria, tnum, opts, fixed=None):
             print_header=True,
         )
 
+    progress = opts.get("progress")
+
     def _on_state(s):
         if do_log:
             print_stats([s], print_header=False)
+        if progress is not None:
+            # outer cycles fill 0-0.8, then each recovery cycle halves what is left
+            if s.recovery:
+                progress(1.0 - 0.2 * 0.5 ** (s.recovery_iter + 1))
+            elif s.outer_iter >= 0:
+                progress(0.8 * min(s.outer_iter + 1, outer_iter_max) / outer_iter_max)
 
     # Keep output compact: disable verbose per-zone logs inside meshkernel orthogonalization.
     vert_out, face_nodes_0b, stats = ortho_merge_iterate_tria(
@@ -98,7 +106,7 @@ def _ortho_merge_pipeline(vert, conn, tria, tnum, opts, fixed=None):
         recovery_buffer_growth=int(opts.get("recovery_buffer_growth", 1)),
         recovery_smooth_iter_growth=int(opts.get("recovery_smooth_iter_growth", 6)),
         recovery_global_iter_growth=int(opts.get("recovery_global_iter_growth", 1)),
-        on_state=_on_state if do_log else None,
+        on_state=_on_state if (do_log or progress is not None) else None,
         verbose=False,
         jsferic=jsferic,
         merge_small_links=merge_small_links,
@@ -320,6 +328,8 @@ def smood(
         - ``recovery_merge_from_iter`` : int, default ``2`` — recovery cycle
           (``recovery=N`` in the log) the last-resort merge starts at
         - ``disp`` : int or float, default ``4`` — progress interval; ``np.inf`` for quiet
+        - ``progress`` : callable, optional — called with an estimate of the
+          fraction done (0 to 1) after each ortho/merge and recovery cycle
     hfun : callable, optional
         Mesh-size function (reserved for future use).
     harg : tuple, optional

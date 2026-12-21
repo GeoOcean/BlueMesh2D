@@ -12,13 +12,36 @@ about=Wraps the BlueMesh2D meshing library as QGIS Processing algorithms: from a
     Each stage produces an ordinary QGIS layer, so every intermediate result can be inspected and hand-edited before the next step; an all-in-one algorithm is also available for a single-dialog run.
     Step-by-step tutorial (PDF): https://github.com/GeoOcean/BlueMesh2D/blob/develop/docs/Tuto_BlueMesh2D_Santander.pdf
     Dependencies need no manual setup. On first load the plugin detects what is missing and installs it in one click (Plugins ▸ BlueMesh2D ▸ Check / install dependencies). pip runs in QGIS's own interpreter; on Debian/Ubuntu system Python (PEP 668) the packages go into a plugin-managed virtual environment instead, leaving the system Python untouched. Installing bluemesh2d brings numpy, scipy, shapely, rasterio, matplotlib, netCDF4, xarray and triangle with it.
-version=0.2.0
+version=0.3.0
 author=Geomatics and Ocean Engineering Group
 email=faugeree@unican.es
 tracker=https://github.com/GeoOcean/BlueMesh2D/issues
 repository=https://github.com/GeoOcean/BlueMesh2D
 homepage=https://github.com/GeoOcean/BlueMesh2D/tree/develop/bluemesh2d_qgis
 changelog=
+    0.3.0
+    - Stage 4 / all-in-one: new advanced option "Parallel processes" (default
+      1 = serial, -1 = all CPU cores). The domain is split into strips of
+      equal estimated size, meshed, smoothed and orthogonalised at the same
+      time, then the strip interfaces are re-smoothed. Works on Windows, macOS
+      and Linux; falls back to the serial mesher (with a message) when no
+      worker process can be started, the boundary is not made of closed
+      rings or the mesh is too small to split.
+    - The progress bar now advances during refinement, smoothing and smood
+      orthogonalisation instead of jumping between them, in serial and
+      parallel runs. In parallel runs Cancel is honoured within half a second.
+    - Dependency installer: a NumPy installed in the user site-packages that
+      shadows the one shipped with QGIS (symptom: "'NoneType' object has no
+      attribute 'write'" on Windows) is detected and reported, and "Install
+      now" puts back a compatible version. Every install is pinned to the
+      NumPy major version QGIS ships.
+    - Library fixes from bluemesh2d 0.2.2: smoothing no longer leaves
+      holes where triangles touched the first mesh vertex; the water polygon
+      keeps lakes on islands as valid polygons instead of failing with
+      "unable to assign free hole to a shell"; the default smood
+      orthogonality threshold (max |cos phi|) is 0.48.
+    - Requires bluemesh2d 0.2.3 or newer (0.2.2 for the library fixes above, 0.2.3
+      for the progress bar).
     0.2.0
     - Cross-platform install fixes. The manual fallback commands shown in the
       dependency dialog now quote every requirement: unquoted, "bluemesh2d>=0.1.8"
@@ -97,7 +120,7 @@ changelog=
       UGRID NetCDF, plus an all-in-one algorithm.
 category=Analysis
 icon=icon.png
-external_deps=bluemesh2d>=0.1.8,pyproj,shapely>=2.0,netCDF4>=1.6.4,xarray>=2023.1,scipy>=1.10
+external_deps=bluemesh2d>=0.2.3,pyproj,shapely>=2.0,netCDF4>=1.6.4,xarray>=2023.1,scipy>=1.10
 experimental=False
 deprecated=False
 hasProcessingProvider=yes

@@ -51,7 +51,8 @@ On top of the meshing primitives, the top level of `bluemesh2d` also carries the
 staged bathymetry-to-mesh workflow the QGIS plugin drives: `pipeline` (the
 raster → water polygon → hfun → boundary → mesh → NetCDF orchestration, with
 `MeshConfig` / `generate_mesh`), `meshgen` (refine / smooth / smood for a given
-PSLG), `smood` (Delft3D-FM orthogonalisation), plus `dependencies` and
+PSLG), `parallel` (multi-process meshing, see below), `smood` (Delft3D-FM
+orthogonalisation), plus `dependencies` and
 `feedback` (optional-import checks and progress/cancellation plumbing, so the
 same code runs headless or inside QGIS).
 
@@ -87,6 +88,37 @@ pip install -e .
 
 More examples available in [`BlueMath`](https://github.com/GeoOcean/BlueMath/tree/main/toolkit/mesh).
 
+#### Parallel meshing
+
+Large meshes can be generated on several CPU cores. The domain is cut into
+vertical strips holding about the same estimated number of triangles; each
+strip is refined, smoothed and orthogonalised (`smood`) in its own process, the
+strips are merged, and a band of triangles around each cut is re-smoothed so the
+interfaces leave no seam. The parallel mode is optional: `workers=1` (the
+default) runs the unchanged serial pipeline.
+
+```python
+from bluemesh2d.meshgen import mesh_pslg
+
+# workers=-1 uses every CPU core available to the process
+vert, tria = mesh_pslg(node, edge, hfun, do_smooth=True, do_smood=True, workers=-1)
+```
+
+The same `workers` setting exists on `MeshConfig` (`bluemesh2d.pipeline`) and as
+the *Parallel processes* advanced option of the QGIS mesh algorithms.
+
+- Works on Linux (worker processes are forked) as well as Windows and macOS
+  (worker processes are spawned). Inside an application such as QGIS, the
+  workers run a standalone Python of the same version found next to it.
+- Under spawn, the size function is sent to the workers, so it must be
+  picklable: the grid-based size functions built by `bluemesh2d` are; a custom
+  Python function that is not makes the run fall back to serial.
+- It also falls back to serial, with a message, when no worker process can be
+  started, when the boundary is not made of closed rings, or when the mesh is
+  too small to split (each strip needs about 20 000 triangles).
+- The result follows the same size function as a serial run but is not
+  node-for-node identical to it.
+
 #### Documentation
 
 A step-by-step tutorial covering the library and the QGIS workflow is available as a PDF:
@@ -109,7 +141,8 @@ run it installs `bluemesh2d` from PyPI into QGIS's Python (Plugins ▸ BlueMesh2
 3. **Resample boundary** to the element size, producing an editable boundary
    line layer.
 4. **Generate mesh from boundary** — Delaunay / Frontal-Delaunay refinement,
-   optional smoothing and `smood` orthogonalization (Delft3D-FM).
+   optional smoothing and `smood` orthogonalization (Delft3D-FM), serial or on
+   several CPU cores (*Parallel processes*, see [Parallel meshing](#parallel-meshing)).
 5. **Generate boundary conditions** — classify the mesh boundary into
    open / closed / island lines, editable directly in QGIS.
 6. **Export** — UGRID NetCDF (with or without Delft3D-FM open-boundary

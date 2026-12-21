@@ -126,3 +126,12 @@ def test_spawn_gives_the_same_mesh_as_fork(monkeypatch):
     assert fork is not None and spawn is not None
     np.testing.assert_allclose(spawn[0], fork[0], atol=1e-9)
     np.testing.assert_array_equal(spawn[1], fork[1])
+
+
+def test_minus_one_workers_means_all_available_cores(monkeypatch):
+    monkeypatch.setattr(par, "available_cpus", lambda: 12)
+    assert par.resolve_workers(-1) == 12
+    assert par.resolve_workers(None) == par.resolve_workers(0) == 1
+    assert par.resolve_workers(4) == 4
+    with pytest.raises(ValueError):
+        par.resolve_workers(-2)

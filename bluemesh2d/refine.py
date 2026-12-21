@@ -38,6 +38,8 @@ def refine(node=None, edge=None, part=None, opts=None, hfun=None, *harg):
         - ``siz1`` : float, default ``1.333`` — edge relative-length threshold
         - ``siz2`` : float, default ``1.300`` — triangle relative-length threshold
         - ``disp`` : int or float, default ``10`` — progress interval; ``np.inf`` for quiet
+        - ``progress`` : callable, optional — called with the current number
+          of triangles after each refinement iteration
     hfun : float or callable, optional
         Mesh-size function or constant spacing. If callable, must accept
         ``vert`` ``(N, 2)`` and return ``hvrt`` ``(N,)`` (fully vectorized).
@@ -649,6 +651,8 @@ def cdtref2(vert, conn, tria, tnum, node, PSLG, part, opts, hfun, harg, iter):
         ttic = time.time()
         edge, tria = tricon(tria, conn)
         tcpu["tcon"] += time.time() - ttic
+        if opts.get("progress") is not None:
+            opts["progress"](tria.shape[0])
 
         if iter >= opts["iter"]:
             break

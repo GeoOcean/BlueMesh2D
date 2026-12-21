@@ -25,7 +25,9 @@ import time
 
 import numpy as np
 
-from .feedback import _check
+import functools
+
+from .feedback import STAGE_WEIGHTS, _check, _StageProgress, count_fraction
 
 NUDGE = 6000.0            # m, how far a cut may move from its balanced position
 BALANCE = 0.25            # ... and at most this fraction of one strip's triangles
@@ -35,6 +37,9 @@ _QUIET = {"disp": np.inf}
 _G = {}                   # shared job data, handed to each pool's workers at start-up
 _PY_NAME = re.compile(r"^python(\d+(\.\d+)?)?w?(\.exe)?$", re.IGNORECASE)
 _SPAWN_EXE = {}
+_PROG = None              # worker side: shared array of per-job fractions done
+_SLOT = 0                 # worker side: this job's index in _PROG
+POLL = 0.5                # s, how often the parent refreshes progress and checks cancel
 
 
 def _runs_this_python(exe):
@@ -107,6 +112,26 @@ def _context():
     if exe:
         ctx.set_executable(exe)
     return ctx
+
+
+def available_cpus():
+    """CPU cores this process may use (its affinity mask where the OS has one,
+    e.g. a cluster job's allocation), at least 1."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+def resolve_workers(workers):
+    """Number of processes for a ``workers`` setting: -1 means all available
+    cores, None or 0 means 1 (serial)."""
+    n = int(workers or 1)
+    if n == -1:
+        return available_cpus()
+    if n < -1:
+        raise ValueError(f"workers must be -1 (all cores) or a positive number, not {n}")
+    return n
 
 
 def parallel_available():
@@ -471,7 +496,29 @@ def defects(vert, tria, smalllink, qmin=0.5, cmax=0.49, ortho_check=True):
 
 # ---------------------------------------------------------------- workers ---
 
-def _worker_init(g=None):
+class _SlotFeedback:
+    """Worker-side feedback: progress goes to this job's slot in _PROG."""
+
+    def setProgress(self, f):
+        if _PROG is not None:
+            _PROG[_SLOT] = max(_PROG[_SLOT], float(f))
+
+
+def _worker_progress(weights):
+    return _StageProgress(_SlotFeedback(), 0.0, 1.0, weights)
+
+
+def _tracked(func, item):
+    global _SLOT
+    _SLOT, job = item
+    out = func(job)
+    _SlotFeedback().setProgress(1.0)
+    return out
+
+
+def _worker_init(g=None, prog=None):
+    global _PROG
+    _PROG = prog
     if g is not None:
         _G.clear()
         _G.update(g)
@@ -486,16 +533,29 @@ def _worker_init(g=None):
         pass
 
 
-def _run_pool(func, jobs, workers, feedback, p0, p1, label):
+def _run_pool(func, jobs, workers, feedback, p0, p1, label, weights=None):
     """Map func over jobs in a worker pool, reporting progress between p0 and
     p1 and stopping (pool terminated) if the run is canceled. The workers get
-    a copy of :data:`_G` (inherited when forked, pickled when spawned)."""
+    a copy of :data:`_G` (inherited when forked, pickled when spawned).
+
+    Each job writes its fraction done to a shared array (see
+    :class:`_SlotFeedback`); every POLL seconds the parent sums them, weighted
+    by ``weights`` (default: equal), and checks for cancel."""
     out = []
-    with _context().Pool(min(workers, max(len(jobs), 1)), initializer=_worker_init,
-                         initargs=(dict(_G),)) as pool:
-        for i, r in enumerate(pool.imap_unordered(func, jobs, chunksize=1)):
-            out.append(r)
-            feedback.setProgress(p0 + (p1 - p0) * (i + 1) / len(jobs))
+    ctx = _context()
+    w = np.ones(len(jobs)) if weights is None else np.maximum(np.asarray(weights, float), 1e-12)
+    prog = ctx.RawArray("d", max(len(jobs), 1))
+    bar = _StageProgress(feedback, p0, p1, {"all": 1.0})
+    on_all = bar.stage("all")
+    with ctx.Pool(min(workers, max(len(jobs), 1)), initializer=_worker_init,
+                  initargs=(dict(_G), prog)) as pool:
+        it = pool.imap_unordered(functools.partial(_tracked, func), list(enumerate(jobs)), chunksize=1)
+        while len(out) < len(jobs):
+            try:
+                out.append(it.next(timeout=POLL))
+            except mp.TimeoutError:
+                pass
+            on_all(float(np.dot(w, np.frombuffer(prog, dtype=float)[:len(jobs)])) / w.sum())
             _check(feedback)
     feedback.pushInfo(f"{label}: {len(jobs)} jobs done")
     return out
@@ -515,7 +575,24 @@ def _mesh_strip(args):
     verts, trias, off, notes = [], [], 0, []
     t = np.zeros(3)
     sink = io.StringIO()
+    est = _G.get("strip_est", {}).get(k)
+    weights = {"refine1": 0.5 * STAGE_WEIGHTS["refine"], "refine2": 0.5 * STAGE_WEIGHTS["refine"]}
+    if _G["do_smooth"]:
+        weights["smooth"] = STAGE_WEIGHTS["smooth"]
+    if _G["do_smood"]:
+        # the strips run fewer smood cycles than a serial run (default 4)
+        weights["smood"] = STAGE_WEIGHTS["smood"] * min(1.0, _G["strip_smood_iter"] / 4.0)
+    area = sum(p.area for p in polys) or 1.0
+    a_done = 0.0
     for poly in polys:
+        f0, f1 = a_done / area, (a_done + poly.area) / area
+        a_done += poly.area
+        bar = _StageProgress(_SlotFeedback(), f0, f1, weights)
+        e = est * poly.area / area if est else None
+
+        def on_count(stage, e=e, bar=bar):
+            cb = bar.stage(stage)
+            return lambda n: cb(count_fraction(n, e))
         t0 = time.time()
         ring = [np.asarray(r.coords)[:-1] for r in [poly.exterior, *poly.interiors]]
         node = np.vstack(ring)
@@ -525,10 +602,14 @@ def _mesh_strip(args):
         g = fixed_pts[shapely.contains_xy(poly, fixed_pts[:, 0], fixed_pts[:, 1])] if len(fixed_pts) else fixed_pts
         with contextlib.redirect_stdout(sink):
             v1, e1, _, _ = refine(node, edge, [np.arange(len(edge))],
-                                  {"kind": _G["kind"], "ref1": "refine", **_QUIET}, hfun)
+                                  {"kind": _G["kind"], "ref1": "refine", **_QUIET,
+                                   **({"progress": on_count("refine1")} if e else {})}, hfun)
+            bar.done("refine1")
             node, edge = unsplit_cuts(node, v1, e1, cuts)
             vert, etri, tria, tnum = refine(np.vstack([node, g]) if len(g) else node, edge, [np.arange(len(edge))],
-                                            {"kind": _G["kind"], "ref1": "preserve", **_QUIET}, hfun)
+                                            {"kind": _G["kind"], "ref1": "preserve", **_QUIET,
+                                             **({"progress": on_count("refine2")} if e else {})}, hfun)
+            bar.done("refine2")
         t1 = time.time()
         if len(tria) == 0:
             notes.append(f"strip {k}: {poly.area:.0f} m2 piece gave no triangle")
@@ -543,7 +624,9 @@ def _mesh_strip(args):
         if _G["do_smooth"]:
             try:
                 with contextlib.redirect_stdout(sink):
-                    vert, etri, tria, tnum = smooth(vert, etri, tria, tnum, dict(_QUIET), hfun, fixed=pinned(vert))
+                    vert, etri, tria, tnum = smooth(vert, etri, tria, tnum,
+                                                    {**_QUIET, "progress": bar.stage("smooth")}, hfun,
+                                                    fixed=pinned(vert))
             except ValueError as err:
                 notes.append(f"strip {k}: smooth failed ({err})")
         t2 = time.time()
@@ -561,12 +644,14 @@ def _mesh_strip(args):
                         vs = vert[nodes]
                         fx = np.union1d(_locate(vs, vert[pinned(vert)]), _locate(vs, vert[np.unique(tria[big])]))
                         vs, _, ts, _ = smood(vs, bnd, ts, np.ones((len(ts), 1), int),
-                                             _smood_opts({"iter": _G["strip_smood_iter"]}), fixed=fx)
+                                             _smood_opts({"iter": _G["strip_smood_iter"],
+                                                          "progress": bar.stage("smood")}), fixed=fx)
                         nb, tb, _ = _submesh(tria[big])
                         vert, tria, _ = merge([(0, vs, ts), (1, vert[nb], tb)])
                     else:
                         vert, etri, tria, tnum = smood(vert, etri, tria, tnum,
-                                                       _smood_opts({"iter": _G["strip_smood_iter"]}),
+                                                       _smood_opts({"iter": _G["strip_smood_iter"],
+                                                                    "progress": bar.stage("smood")}),
                                                        fixed=pinned(vert))
             except (ValueError, RuntimeError) as err:
                 notes.append(f"strip {k}: smood failed ({str(err)[:120]})")
@@ -590,12 +675,19 @@ def _patch_job(args):
     nodes, t, bnd = _submesh(sub[~gh])
     v = vert[nodes]
     border = bnd[np.isin(nodes[bnd], _G["inner"]).all(1)]
+    weights = {}
+    if _G["do_smooth"]:
+        weights["smooth"] = STAGE_WEIGHTS["smooth"]
+    if _G["do_smood"]:
+        weights["smood"] = STAGE_WEIGHTS["smood"]
+    bar = _worker_progress(weights or {"none": 1.0})
     t0 = time.time()
     if _G["do_smooth"]:
         a0 = _area(v, t).sum()
         try:
             with contextlib.redirect_stdout(sink):
-                v1, _, t1_, _ = smooth(v, bnd, t, np.ones((len(t), 1), int), dict(_QUIET), _G["hfun"],
+                v1, _, t1_, _ = smooth(v, bnd, t, np.ones((len(t), 1), int),
+                                       {**_QUIET, "progress": bar.stage("smooth")}, _G["hfun"],
                                        fixed=np.union1d(border.ravel(), _locate(v, fixed_pts)))
             if abs(_area(v1, t1_).sum() - a0) > 1e-6 * a0:
                 notes.append(f"patch {k}: smooth changed the area, patch kept as is")
@@ -615,7 +707,8 @@ def _patch_job(args):
         a1 = _area(v, t).sum()
         try:
             with contextlib.redirect_stdout(sink):
-                v2, _, t2_, _ = smood(v, bnd, t, np.ones((len(t), 1), int), _smood_opts(), fixed=fixed)
+                v2, _, t2_, _ = smood(v, bnd, t, np.ones((len(t), 1), int),
+                                      _smood_opts({"progress": bar.stage("smood")}), fixed=fixed)
             da = _area(v2, t2_).sum() / a1 - 1
             if abs(da) > 1e-6:
                 notes.append(f"patch {k}: smood changed the area by {da:.1e}, smooth result kept")
@@ -680,7 +773,7 @@ def patch_pass(vert, tria, sel, workers, feedback, p0, p1, label):
         jobs.append((k, tria[sub], np.r_[np.zeros(len(g), bool), np.ones(len(ring), bool)]))
     jobs.sort(key=lambda j: -len(j[1]))
     _G.update(vert=vert, inner=inner)
-    res = _run_pool(_patch_job, jobs, workers, feedback, p0, p1, label)
+    res = _run_pool(_patch_job, jobs, workers, feedback, p0, p1, label, weights=[len(j[1]) for j in jobs])
     keep = np.ones(len(tria), bool)
     keep[sel] = False
     v, t, _ = merge([(0, vert, tria[keep])] + [(k + 1, vv, tt) for k, vv, tt, _, _ in res])
@@ -729,7 +822,7 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
     fixed = np.zeros((0, 2)) if fixed_points is None else np.asarray(fixed_points, float).reshape(-1, 2)
     fixed = fixed[shapely.contains_xy(res, fixed[:, 0], fixed[:, 1])] if len(fixed) else fixed
     cuts, angles, clears = balanced_cuts(res, x, w, n, hfun, fixed)
-    feedback.pushInfo(f"Parallel meshing: about {est / 1e6:.2f} M triangles, {n} strips, {workers} workers")
+    feedback.pushInfo(f"Parallel meshing: about {est / 1e6:.2f} M triangles, {n} strips, {min(workers, n)} processes")
     if np.any(angles < MIN_CROSS) or np.any(clears < 0.5):
         feedback.pushInfo("Some cuts could not avoid the boundary features (angles "
                           f"{np.round(angles, 1).tolist()} deg, clearances {np.round(clears, 2).tolist()} h); "
@@ -749,9 +842,13 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
     _G.clear()
     _G.update(hfun=hfun, fixed=fixed, cuts=cuts, kind=kind, do_smooth=do_smooth, do_smood=do_smood,
               smood_opts=smood_opts, strip_smood_iter=int(strip_smood_iter))
+    edges_x = np.concatenate([[-np.inf], cuts, [np.inf]])
+    strip_est = {k: float(w[(x >= edges_x[k]) & (x < edges_x[k + 1])].sum()) for k, _ in jobs}
+    _G["strip_est"] = strip_est
     try:
         t1 = time.time()
-        results = _run_pool(_mesh_strip, jobs, workers, feedback, 10, 60, "Strips")
+        results = _run_pool(_mesh_strip, jobs, workers, feedback, 10, 60, "Strips",
+                            weights=[strip_est[k] for k, _ in jobs])
         for r in results:
             for s in r[4]:
                 feedback.pushWarning(s)

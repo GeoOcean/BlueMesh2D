@@ -4,7 +4,10 @@ from __future__ import annotations
 import contextlib
 
 from .dependencies import smood_dependencies
-from .feedback import _LogWriter, _NullFeedback, _available_ram_bytes, _check
+from .feedback import (
+    STAGE_WEIGHTS, _LogWriter, _NullFeedback, _StageProgress, _available_ram_bytes, _check,
+    count_fraction,
+)
 
 
 def _warn_if_mesh_too_big(node, edge, hfuns, feedback):
@@ -12,7 +15,8 @@ def _warn_if_mesh_too_big(node, edge, hfuns, feedback):
 
     The expected triangle count is ``~(2/sqrt(3)) * integral(dA / h^2)``,
     evaluated by sampling `hfuns` on a coarse grid over the PSLG polygons.
-    Estimation errors are fine here -- this only decides whether to warn.
+    Estimation errors are fine here -- this only decides whether to warn
+    and paces the progress bar. Returns the estimate, or None.
     """
     try:
         import numpy as np
@@ -49,8 +53,9 @@ def _warn_if_mesh_too_big(node, edge, hfuns, feedback):
             msg += (" Consider increasing Min element size or reducing the "
                     "domain.")
             feedback.pushWarning(msg)
+        return n_tria
     except Exception:
-        pass  # a failed estimate must never block the run
+        return None  # a failed estimate must never block the run
 
 
 def _locate_fixed(vert, fixed_points, feedback, tol=1e-6):
@@ -117,8 +122,8 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
     feedback : object or None, optional
         Feedback sink, see :func:`extract_water_polygon`.
     workers : int, optional
-        Number of processes. ``1`` (default) runs the serial pipeline. Above
-        1, the domain is meshed in parallel strips (see
+        Number of processes. ``1`` (default) runs the serial pipeline; ``-1``
+        uses all available CPU cores. Above 1, the domain is meshed in parallel strips (see
         :mod:`bluemesh2d.parallel`); when no worker process can be started,
         the size function cannot be sent to spawned workers, the boundary is
         not made of closed rings or the mesh is too small to split, it falls
@@ -160,7 +165,7 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
         else:
             fixed_points = None
 
-    _warn_if_mesh_too_big(node, edge, hfuns, feedback)
+    n_est = _warn_if_mesh_too_big(node, edge, hfuns, feedback)
     feedback.setProgress(5)
 
     smood_opts = {}
@@ -170,7 +175,9 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
         smood_opts["recovery_merge_small_links"] = True
         smood_opts["recovery_merge_from_iter"] = int(smood_recovery_merge_from)
 
-    if int(workers or 1) > 1:
+    from bluemesh2d.parallel import resolve_workers
+    workers = resolve_workers(workers)
+    if workers > 1:
         from bluemesh2d.parallel import mesh_pslg_parallel, parallel_available
         if do_smood and smood_dependencies():
             raise RuntimeError(
@@ -189,12 +196,23 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
                     _locate_fixed(vert, fixed_points, feedback)
                 return vert, tria
 
+    weights = {"refine": STAGE_WEIGHTS["refine"]}
+    if do_smooth:
+        weights["smooth"] = STAGE_WEIGHTS["smooth"]
+    if do_smood:
+        weights["smood"] = STAGE_WEIGHTS["smood"]
+    bar = _StageProgress(feedback, 5, 100, weights)
+    ref_opts = {"kind": kind}
+    if n_est:
+        on_refine = bar.stage("refine")
+        ref_opts["progress"] = lambda n: on_refine(count_fraction(n, n_est))
+
     feedback.pushInfo(f"Refining mesh ({len(node)} boundary nodes, kind={kind}) ...")
     with contextlib.redirect_stdout(_LogWriter(feedback)):
-        vert, etri, tria, tnum = refine(node, edge, [], {"kind": kind}, hfuns)
+        vert, etri, tria, tnum = refine(node, edge, [], ref_opts, hfuns)
     _check(feedback)
     feedback.pushInfo(f"Refined: {len(vert)} nodes, {len(tria)} triangles")
-    feedback.setProgress(55)
+    bar.done("refine")
 
     # refine never moves input nodes, so fixed points can be re-located by
     # coordinate after each stage (indices change with mesh compaction)
@@ -211,12 +229,12 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
     if do_smooth:
         feedback.pushInfo("Smoothing mesh ...")
         with contextlib.redirect_stdout(_LogWriter(feedback)):
-            vert, etri, tria, tnum = smooth(vert, etri, tria, tnum, {}, hfuns,
+            vert, etri, tria, tnum = smooth(vert, etri, tria, tnum, {"progress": bar.stage("smooth")}, hfuns,
                                             fixed=fixed_idx)
         _check(feedback)
         if fixed_points is not None:
             fixed_idx = _locate_fixed(vert, fixed_points, feedback)
-        feedback.setProgress(85)
+        bar.done("smooth")
 
     if do_smood:
         missing = smood_dependencies()
@@ -234,13 +252,14 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
                 f"{int(smood_recovery_merge_from)})")
         try:
             with contextlib.redirect_stdout(_LogWriter(feedback)):
-                vert, etri, tria, tnum = smood(vert, etri, tria, tnum, smood_opts,
+                vert, etri, tria, tnum = smood(vert, etri, tria, tnum, {**smood_opts, "progress": bar.stage("smood")},
                                                fixed=fixed_idx)
         except ImportError as exc:
             raise RuntimeError(
                 f"smood needs an optional package that is not installed: {exc}. "
                 "Install it or disable the smood option.")
         _check(feedback)
+        bar.done("smood")
         feedback.pushInfo(f"After smood: {len(vert)} nodes, {len(tria)} faces")
 
     return vert, tria

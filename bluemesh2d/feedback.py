@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import math
 import sys
 
 
@@ -91,6 +92,45 @@ class _SubProgress:
     def setProgress(self, pct):
         self._fb.setProgress(
             self._lo + (self._hi - self._lo) * float(pct) / 100.0)
+
+
+# share of the meshing time per stage, measured on serial runs
+STAGE_WEIGHTS = {"refine": 1.0, "smooth": 3.0, "smood": 6.0}
+
+
+def count_fraction(n, expected):
+    """Fraction done when ``n`` of about ``expected`` items exist: linear up
+    to 0.9, then easing towards 1 so an underestimate never fills the bar."""
+    r = n / expected if expected else 0.0
+    return r if r <= 0.9 else 1.0 - 0.1 * math.exp(-(r - 0.9) / 0.1)
+
+
+class _StageProgress:
+    """Spreads [lo, hi] over consecutive weighted stages; the bar only moves
+    forward. ``stage(name)`` returns a callback taking that stage's fraction
+    done (0 to 1)."""
+
+    def __init__(self, feedback, lo, hi, weights):
+        self._fb = feedback
+        self._last = float(lo)
+        total = float(sum(weights.values())) or 1.0
+        self._span, x = {}, float(lo)
+        for name, w in weights.items():
+            d = (hi - lo) * w / total
+            self._span[name] = (x, x + d)
+            x += d
+
+    def set(self, pct):
+        if pct > self._last + 1e-9:
+            self._last = pct
+            self._fb.setProgress(pct)
+
+    def stage(self, name):
+        a, b = self._span[name]
+        return lambda f: self.set(a + (b - a) * min(max(float(f), 0.0), 1.0))
+
+    def done(self, name):
+        self.set(self._span[name][1])
 
 
 def _available_ram_bytes():
