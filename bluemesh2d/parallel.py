@@ -1,4 +1,6 @@
-"""Optional multicore meshing by domain decomposition (Linux, fork start method).
+"""Optional multicore meshing by domain decomposition.
+
+Workers are forked on Linux and spawned on Windows and macOS (see :func:`_context`).
 
 The domain is cut by vertical lines into strips of equal estimated triangle
 count. Each strip is refined, smoothed and orthogonalized in its own process,
@@ -13,7 +15,12 @@ from __future__ import annotations
 import contextlib
 import io
 import multiprocessing as mp
+import os
+import pickle
+import re
+import subprocess  # nosec B404 -- fixed argv, shell=False
 import sys
+import sysconfig
 import time
 
 import numpy as np
@@ -21,15 +28,90 @@ import numpy as np
 from .feedback import _check
 
 NUDGE = 6000.0            # m, how far a cut may move from its balanced position
+BALANCE = 0.25            # ... and at most this fraction of one strip's triangles
 MIN_CROSS = 40.0          # deg, > acos(0.8): refine treats sharper junctions as features
 MIN_TRI_PER_STRIP = 20000
 _QUIET = {"disp": np.inf}
-_G = {}                   # set before each fork: the workers inherit it
+_G = {}                   # shared job data, handed to each pool's workers at start-up
+_PY_NAME = re.compile(r"^python(\d+(\.\d+)?)?w?(\.exe)?$", re.IGNORECASE)
+_SPAWN_EXE = {}
+
+
+def _runs_this_python(exe):
+    """True when ``exe`` starts and is the running ``major.minor`` Python.
+
+    Run without ``-I``, like spawn runs it: the environment the host set up
+    (PYTHONHOME, PATH...) is what makes a bundled interpreter work.
+    """
+    flags = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
+    code = "import sys; sys.exit(0 if sys.version_info[:2] == (%d, %d) else 3)" % sys.version_info[:2]
+    try:
+        return subprocess.run([exe, "-c", code], capture_output=True, timeout=30,  # nosec B603
+                              **flags).returncode == 0
+    except Exception:
+        return False
+
+
+def _spawn_python():
+    """Interpreter for spawned workers: ``""`` for the default, None if none.
+
+    Embedded in an application (QGIS), ``sys.executable`` is the application
+    itself, which spawn would start instead of Python: a standalone Python of
+    the same version next to it is used instead. On Windows ``pythonw.exe``
+    comes first, so no console window opens per worker.
+    """
+    if "exe" in _SPAWN_EXE:
+        return _SPAWN_EXE["exe"]
+    found = None
+    if _PY_NAME.match(os.path.basename(sys.executable or "")):
+        found = ""
+    else:
+        ver = "%d.%d" % sys.version_info[:2]
+        if sys.platform == "win32":
+            names = ("pythonw.exe", "python.exe", "python3.exe")
+        else:
+            names = (f"python{ver}", "python3", "python")
+        base = getattr(sys, "base_exec_prefix", sys.exec_prefix)
+        dirs = [sysconfig.get_config_var("BINDIR"), sys.exec_prefix, os.path.join(sys.exec_prefix, "bin"),
+                base, os.path.join(base, "bin"), os.path.dirname(sys.executable or ""),
+                os.path.join(os.path.dirname(sys.executable or ""), "bin")]
+        seen = set()
+        for d in dirs:
+            for n in names:
+                c = os.path.join(d, n) if d else None
+                if not c or c in seen or not os.path.isfile(c):
+                    continue
+                seen.add(c)
+                if _runs_this_python(c):
+                    found = c
+                    break
+            if found:
+                break
+    _SPAWN_EXE["exe"] = found
+    return found
+
+
+def _context():
+    """Multiprocessing context for the worker pools, or None if none can run.
+
+    Linux: fork (workers inherit the parent's memory). Windows (no fork) and
+    macOS (fork is unsafe in a GUI process such as QGIS): spawn, with the
+    interpreter from :func:`_spawn_python`.
+    """
+    if sys.platform.startswith("linux") and "fork" in mp.get_all_start_methods():
+        return mp.get_context("fork")
+    exe = _spawn_python()
+    if exe is None:
+        return None
+    ctx = mp.get_context("spawn")
+    if exe:
+        ctx.set_executable(exe)
+    return ctx
 
 
 def parallel_available():
-    """True when multicore meshing can run here (Linux with fork)."""
-    return sys.platform.startswith("linux") and "fork" in mp.get_all_start_methods()
+    """True when multicore meshing can run here (see :func:`_context`)."""
+    return _context() is not None
 
 
 # --------------------------------------------------------------- geometry ---
@@ -141,7 +223,9 @@ def _clearance(edges, prev, hv, c, fixed=None, hf=None):
 def balanced_cuts(res, x, w, n, hfun, fixed=None):
     """n-1 cut abscissas at equal cumulative weight, each nudged to cross the
     boundary at >= MIN_CROSS deg, keep outline vertices >= h/2 away, then to
-    maximise its shortest piece inside res. Returns cuts, angles, clearances."""
+    maximise its shortest piece inside res. A cut moves at most NUDGE and at
+    most BALANCE of one strip's weight; ties go to the balanced position.
+    Returns cuts, angles, clearances."""
     from shapely.geometry import LineString
     o = np.argsort(x)
     cum = np.cumsum(w[o])
@@ -152,14 +236,21 @@ def balanced_cuts(res, x, w, n, hfun, fixed=None):
     sizes = [len(r) - 1 for r in rings]
     prev = np.concatenate([s + np.roll(np.arange(m), 1) for s, m in zip(np.cumsum([0] + sizes[:-1]), sizes)])
     hf = _hval(hfun, fixed) if fixed is not None and len(fixed) else None
-    c0s = x[o][np.searchsorted(cum, np.arange(1, n) / n * cum[-1])]
+    xo = x[o]
+
+    def at(frac):
+        return xo[min(np.searchsorted(cum, frac * cum[-1]), len(xo) - 1)]
+
+    c0s = np.array([at(k / n) for k in range(1, n)])
     mids = np.concatenate([[-np.inf], 0.5 * (c0s[1:] + c0s[:-1]), [np.inf]])
     cuts, angles, clears = [], [], []
     for i, c0 in enumerate(c0s):
         best, score, a, b = c0, (-1.0, -1.0, -1.0), 0.0, 0.0
         cand = c0 + np.linspace(-NUDGE, NUDGE, 241)
-        win = cand[(cand > mids[i]) & (cand < mids[i + 1])]
-        for c in np.append(win, c0):
+        lo, hi = at((i + 1 - BALANCE) / n), at((i + 1 + BALANCE) / n)
+        win = cand[(cand > mids[i]) & (cand < mids[i + 1]) & (cand >= lo) & (cand <= hi)]
+        win = win[np.argsort(np.abs(win - c0), kind="stable")]
+        for c in np.append(c0, win):
             ang = _crossing_angle(edges, c)
             if min(ang, MIN_CROSS) < score[0]:
                 continue
@@ -380,7 +471,14 @@ def defects(vert, tria, smalllink, qmin=0.5, cmax=0.49, ortho_check=True):
 
 # ---------------------------------------------------------------- workers ---
 
-def _worker_init():
+def _worker_init(g=None):
+    if g is not None:
+        _G.clear()
+        _G.update(g)
+    # a windowless worker (pythonw.exe) has no stdout/stderr to write to
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w"))
     try:
         from threadpoolctl import threadpool_limits
         threadpool_limits(1)
@@ -389,10 +487,12 @@ def _worker_init():
 
 
 def _run_pool(func, jobs, workers, feedback, p0, p1, label):
-    """Map func over jobs in a fork pool, reporting progress between p0 and
-    p1 and stopping (pool terminated) if the run is canceled."""
+    """Map func over jobs in a worker pool, reporting progress between p0 and
+    p1 and stopping (pool terminated) if the run is canceled. The workers get
+    a copy of :data:`_G` (inherited when forked, pickled when spawned)."""
     out = []
-    with mp.get_context("fork").Pool(min(workers, max(len(jobs), 1)), initializer=_worker_init) as pool:
+    with _context().Pool(min(workers, max(len(jobs), 1)), initializer=_worker_init,
+                         initargs=(dict(_G),)) as pool:
         for i, r in enumerate(pool.imap_unordered(func, jobs, chunksize=1)):
             out.append(r)
             feedback.setProgress(p0 + (p1 - p0) * (i + 1) / len(jobs))
@@ -638,6 +738,13 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
     jobs = split_strips(res, hfun, cuts)
     jobs.sort(key=lambda j: -sum(p.area for p in j[1]))
     feedback.setProgress(10)
+    if _context().get_start_method() != "fork":
+        try:
+            pickle.dumps(hfun)
+        except Exception:
+            feedback.pushWarning("This size function cannot be sent to worker processes on this system "
+                                 "(only to forked ones, on Linux); meshing serially.")
+            return None
 
     _G.clear()
     _G.update(hfun=hfun, fixed=fixed, cuts=cuts, kind=kind, do_smooth=do_smooth, do_smood=do_smood,

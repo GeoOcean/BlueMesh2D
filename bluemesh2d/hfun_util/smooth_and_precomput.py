@@ -171,18 +171,37 @@ def smooth_precomput_hfun(hfun, domain=None, max_gradient=0.1, cell_size=None, p
     interp = RegularGridInterpolator(
         (ys, xs), H, method="linear", bounds_error=False, fill_value=None
     )
-    h_lo, h_hi = float(H.min()), float(H.max())
+    return GridSizeFunction(interp, float(H.min()), float(H.max()))
 
-    def hfuns(xy):
+
+class GridSizeFunction:
+    """Size function linearly interpolated on a regular grid.
+
+    A class rather than a closure so that it pickles: the parallel mode sends
+    it to worker processes started with ``spawn`` (Windows, macOS).
+
+    Parameters
+    ----------
+    interp : scipy.interpolate.RegularGridInterpolator
+        Interpolator on ``(ys, xs)`` (row = y, column = x).
+    h_lo, h_hi : float
+        Range the values are clipped to (never below the smallest requested
+        size, so no explosive sub-hmin elements).
+    scalar_for_1d : bool
+        Return a scalar for a single ``(2,)`` point instead of a 1-array.
+    """
+
+    def __init__(self, interp, h_lo, h_hi, scalar_for_1d=True):
+        self.interp = interp
+        self.h_lo = h_lo
+        self.h_hi = h_hi
+        self.scalar_for_1d = scalar_for_1d
+
+    def __call__(self, xy):
         xy = np.asarray(xy, dtype=float)
         one = xy.ndim == 1
         if one:
             xy = xy.reshape(1, -1)
-        # RegularGridInterpolator expects (row=y, col=x) ordering
-        h = interp(np.column_stack([xy[:, 1], xy[:, 0]]))
-        # keep values inside the field's own range (never below the smallest
-        # requested size, so no explosive sub-hmin elements)
-        np.clip(h, h_lo, h_hi, out=h)
-        return h[0] if one else h
-
-    return hfuns
+        h = self.interp(np.column_stack([xy[:, 1], xy[:, 0]]))
+        np.clip(h, self.h_lo, self.h_hi, out=h)
+        return h[0] if one and self.scalar_for_1d else h

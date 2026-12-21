@@ -541,3 +541,45 @@ def test_create_venv_builds_a_working_venv(deps, monkeypatch, tmp_path):
     assert deps._venv_has_pip(made)
     # a second call finds the venv it built instead of building again
     assert deps._create_venv([]) == str(venv)
+
+
+def _fake_numpy(where, version):
+    info = where / f"numpy-{version}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: numpy\nVersion: {version}\n")
+
+
+def _numpy_layout(deps, monkeypatch, tmp_path, user, bundled):
+    user_site, system_site = tmp_path / "user", tmp_path / "system"
+    user_site.mkdir(parents=True)
+    system_site.mkdir(parents=True)
+    if user:
+        _fake_numpy(user_site, user)
+    if bundled:
+        _fake_numpy(system_site, bundled)
+    monkeypatch.setattr(sys, "path", [str(user_site), str(system_site)])
+    monkeypatch.setattr(deps.site, "getusersitepackages",
+                        lambda: str(user_site))
+    monkeypatch.setattr(deps, "_venv_site_packages",
+                        lambda venv=None: str(tmp_path / "venv"))
+
+
+def test_numpy_from_pip_hiding_the_bundled_major_is_flagged(
+        deps, monkeypatch, tmp_path):
+    _numpy_layout(deps, monkeypatch, tmp_path, user="2.2.6", bundled="1.26.4")
+    monkeypatch.setattr(deps, "outdated_packages", lambda: {})
+    assert deps.numpy_conflict() == ("2.2.6", "1.26.4")
+    assert deps.needs_upgrade() is True
+    # the install pins back to the bundled major, not the shadowing one
+    assert deps._numpy_constraint() == "numpy<2"
+
+
+def test_numpy_same_major_or_bundled_only_is_fine(deps, monkeypatch, tmp_path):
+    _numpy_layout(deps, monkeypatch, tmp_path, user="1.26.4", bundled="1.24.2")
+    assert deps.numpy_conflict() is None
+    monkeypatch.undo()
+    _numpy_layout(deps, monkeypatch, tmp_path / "b", user=None,
+                  bundled="1.26.4")
+    assert deps.numpy_conflict() is None
+    assert deps._numpy_constraint() == "numpy<2"

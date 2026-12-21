@@ -145,7 +145,7 @@ def needs_upgrade():
     Such an install satisfies :func:`find_missing` yet is too old for this
     plugin, so the dialog must still offer to install.
     """
-    if outdated_packages():
+    if outdated_packages() or numpy_conflict():
         return True
     current = installed_version()
     if current is None:
@@ -664,18 +664,62 @@ def manual_command(packages=PIP_REQUIRED):
     return f"python3 -m pip install --user {pkgs}"
 
 
-def _numpy_constraint():
-    """Pin numpy to the environment's current major version, if any.
+def _bundled_numpy_version():
+    """Version of the numpy QGIS ships, or None -- metadata only.
 
-    QGIS bundles C extensions (matplotlib, ...) compiled against its own
-    numpy; letting pip pull a numpy with a different MAJOR version into the
-    user site shadows the bundled one and breaks every compiled module with
-    '_ARRAY_API not found'. Reads the version from package metadata only --
-    importing numpy here could itself trigger the clash.
+    That is the first numpy distribution on sys.path outside the pip
+    ``--user`` site and the plugin venv, where this plugin (or a manual pip)
+    installs. Its own copy is the one QGIS's compiled modules were built
+    against.
     """
     try:
-        from importlib.metadata import version
-        major = int(version("numpy").split(".")[0])
+        from importlib.metadata import distributions
+        ours = [site.getusersitepackages(), _venv_site_packages()]
+    except Exception:
+        return None
+    ours = [os.path.normcase(os.path.abspath(p)) for p in ours if p]
+    for dist in distributions(name="numpy"):
+        try:
+            where = os.path.normcase(os.path.abspath(str(dist.locate_file(""))))
+        except Exception:
+            continue
+        if not any(where == p or where.startswith(p + os.sep) for p in ours):
+            return dist.version
+    return None
+
+
+def numpy_conflict():
+    """``(active, bundled)`` numpy versions when their major versions differ.
+
+    A numpy 2 in the user site (pulled in by a manual ``pip install``)
+    shadows QGIS's numpy 1 and breaks every module QGIS compiled against it
+    ('_ARRAY_API not found'; in the QGIS GUI only "'NoneType' object has no
+    attribute 'write'", since numpy reports it on a missing stderr). None
+    when there is no such clash. Metadata only: importing numpy here would
+    trigger the clash itself.
+    """
+    active = installed_version("numpy")
+    bundled = _bundled_numpy_version()
+    if not active or not bundled:
+        return None
+    if _version_tuple(active)[0] == _version_tuple(bundled)[0]:
+        return None
+    return active, bundled
+
+
+def _numpy_constraint():
+    """Pin numpy to the major version QGIS ships (else the active one).
+
+    QGIS bundles C extensions (matplotlib, GDAL, ...) compiled against its
+    own numpy; letting pip pull a numpy with a different MAJOR version into
+    the user site shadows the bundled one and breaks every compiled module
+    with '_ARRAY_API not found'. The bundled version comes first so that an
+    already shadowed install is pinned back, not kept. Reads package metadata
+    only -- importing numpy here could itself trigger the clash.
+    """
+    try:
+        ref = _bundled_numpy_version() or installed_version("numpy")
+        major = int(ref.split(".")[0])
         return f"numpy<{major + 1}"
     except Exception:
         return None
@@ -785,6 +829,11 @@ class DepsDialog:
         current = installed_version()
         if current and _version_tuple(current) < _version_tuple(MIN_VERSION):
             lines.append(f"bluemesh2d {current} (needs {MIN_VERSION} or newer)")
+        clash = numpy_conflict()
+        if clash:
+            lines.append(f"numpy {clash[0]} installed by pip hides the numpy "
+                         f"{clash[1]} QGIS is built on (it will be replaced "
+                         "by a compatible one)")
         return "<br>".join(lines)
 
     def __init__(self, parent=None):

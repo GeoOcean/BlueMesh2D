@@ -179,7 +179,7 @@ class MeshConfig:
     smood_recovery_merge_from: int = 2
 
     interp_order: int = 3            # bathy sampling: 0=nearest,1=bilinear,3=bicubic
-    workers: int = 1                 # >1: parallel strips (Linux only)
+    workers: int = 1                 # >1: parallel strips
 
 
 @dataclass

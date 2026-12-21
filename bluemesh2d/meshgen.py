@@ -118,10 +118,11 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
         Feedback sink, see :func:`extract_water_polygon`.
     workers : int, optional
         Number of processes. ``1`` (default) runs the serial pipeline. Above
-        1, and on Linux only, the domain is meshed in parallel strips (see
-        :mod:`bluemesh2d.parallel`); elsewhere, or when the boundary is not
-        made of closed rings or the mesh is too small to split, it falls back
-        to the serial pipeline.
+        1, the domain is meshed in parallel strips (see
+        :mod:`bluemesh2d.parallel`); when no worker process can be started,
+        the size function cannot be sent to spawned workers, the boundary is
+        not made of closed rings or the mesh is too small to split, it falls
+        back to the serial pipeline.
 
     Returns
     -------
@@ -176,7 +177,8 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
                 "smood (orthogonalization) requires: " + ", ".join(smood_dependencies())
                 + ". Install it, or disable the smood option.")
         if not parallel_available():
-            feedback.pushWarning("Parallel meshing is only available on Linux; meshing serially.")
+            feedback.pushWarning("Parallel meshing found no Python interpreter to start worker processes "
+                                 "with; meshing serially.")
         else:
             out = mesh_pslg_parallel(node, edge, hfuns, int(workers), kind=kind, do_smooth=do_smooth,
                                      do_smood=do_smood, smood_opts=smood_opts, fixed_points=fixed_points,

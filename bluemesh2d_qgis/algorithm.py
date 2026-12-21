@@ -125,9 +125,29 @@ def _check_smood_deps(do_smood):
 def _workers_param(alg):
     import os
     _num(alg, "WORKERS",
-         "Parallel processes for meshing (1 = serial; Linux only, the domain "
-         "is split into strips meshed at the same time)",
+         "Parallel processes for meshing (1 = serial; the domain is split "
+         "into strips meshed at the same time)",
          1, 1, max(1, os.cpu_count() or 1), integer=True, advanced=True)
+
+
+def _workers_kw(alg, parameters, context, target):
+    """``{"workers": n}`` for the library call ``target``; {} when serial.
+
+    Passed only above 1, so a bluemesh2d release without the parallel mode
+    still runs serial meshes; asking it for more processes is a clear error
+    instead of a TypeError.
+    """
+    import inspect
+
+    n = alg.parameterAsInt(parameters, alg.WORKERS, context)
+    if n <= 1:
+        return {}
+    if "workers" not in inspect.signature(target).parameters:
+        raise QgsProcessingException(
+            "Parallel meshing needs a BlueMesh2D library with the 'workers' "
+            "option, which the installed one lacks. Set the parallel "
+            "processes to 1, or install a newer library.")
+    return {"workers": n}
 
 
 def _num(alg, name, label, default, minv=-1e9, maxv=1e9, integer=False,
@@ -1422,7 +1442,7 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
                 smood_recovery_merge_from=self.parameterAsInt(parameters, self.SMOOD_REC_MERGE_FROM, context),
                 fixed_points=fixed_points,
                 feedback=fb,
-                workers=self.parameterAsInt(parameters, self.WORKERS, context))
+                **_workers_kw(self, parameters, context, mesh_pslg))
             interp_idx = self.parameterAsEnum(parameters, self.INTERP_ORDER, context)
             export_ugrid(vert, tria, bathy.source(), utm_crs, out_path,
                          self._INTERP_VALS[interp_idx],
@@ -2133,7 +2153,7 @@ class GenerateMeshAlgorithm(_BaseAlg):
             smood_recovery_merge=self.parameterAsBool(parameters, self.SMOOD_REC_MERGE, context),
             smood_recovery_merge_from=self.parameterAsInt(parameters, self.SMOOD_REC_MERGE_FROM, context),
             interp_order=self._INTERP_VALS[interp_idx],
-            workers=self.parameterAsInt(parameters, self.WORKERS, context),
+            **_workers_kw(self, parameters, context, MeshConfig),
         )
 
         try:
