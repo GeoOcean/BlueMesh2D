@@ -148,7 +148,7 @@ class MeshConfig:
         Default 3.
     workers : int
         Processes for the meshing stage, see :func:`mesh_pslg`. Default 1
-        (serial).
+        (serial); -1 uses all available CPU cores.
     """
 
     raster_path: str
@@ -179,7 +179,7 @@ class MeshConfig:
     smood_recovery_merge_from: int = 2
 
     interp_order: int = 3            # bathy sampling: 0=nearest,1=bilinear,3=bicubic
-    workers: int = 1                 # >1: parallel strips
+    workers: int = 1                 # >1: parallel strips; -1: all cores
 
 
 @dataclass

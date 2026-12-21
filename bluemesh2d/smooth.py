@@ -34,6 +34,8 @@ def smooth(
         - ``vtol`` : float, default ``1.0e-2`` — relative vertex movement tolerance
         - ``iter`` : int, default ``32`` — maximum iterations
         - ``disp`` : int or float, default ``4`` — progress interval; ``np.inf`` for quiet
+        - ``progress`` : callable, optional — called with the fraction of
+          ``iter`` done (0 to 1) after each iteration
     hfun : callable, optional
         Mesh-size function for local edge-length control.
     harg : tuple, optional
@@ -357,6 +359,8 @@ def smooth(
         ntri = tria.shape[0]
         if iter % opts["disp"] == 0:
             print(f"{iter:11d} {nmov:18d} {ntri:18d}")
+        if opts.get("progress") is not None:
+            opts["progress"](1.0 if nmov == 0 else (iter + 1) / opts["iter"])
 
         if nmov == 0:
             break

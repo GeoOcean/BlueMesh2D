@@ -125,21 +125,32 @@ def _check_smood_deps(do_smood):
 def _workers_param(alg):
     import os
     _num(alg, "WORKERS",
-         "Parallel processes for meshing (1 = serial; the domain is split "
-         "into strips meshed at the same time)",
-         1, 1, max(1, os.cpu_count() or 1), integer=True, advanced=True)
+         "Parallel processes for meshing (1 = serial, -1 = all CPU cores; "
+         "the domain is split into strips meshed at the same time)",
+         1, -1, max(1, os.cpu_count() or 1), integer=True, advanced=True)
+
+
+def _available_cpus():
+    import os
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
 
 
 def _workers_kw(alg, parameters, context, target):
     """``{"workers": n}`` for the library call ``target``; {} when serial.
 
-    Passed only above 1, so a bluemesh2d release without the parallel mode
-    still runs serial meshes; asking it for more processes is a clear error
-    instead of a TypeError.
+    -1 (all CPU cores) is resolved here, so it also works with a library
+    release that predates it. Passed only above 1, so a bluemesh2d release
+    without the parallel mode still runs serial meshes; asking it for more
+    processes is a clear error instead of a TypeError.
     """
     import inspect
 
     n = alg.parameterAsInt(parameters, alg.WORKERS, context)
+    if n == -1:
+        n = _available_cpus()
     if n <= 1:
         return {}
     if "workers" not in inspect.signature(target).parameters:
