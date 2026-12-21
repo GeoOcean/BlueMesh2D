@@ -30,7 +30,9 @@ import functools
 from .feedback import STAGE_WEIGHTS, _check, _StageProgress, count_fraction
 
 NUDGE = 6000.0            # m, how far a cut may move from its balanced position
-BALANCE = 0.25            # ... and at most this fraction of one strip's triangles
+BALANCE = 0.25            # ... and at most this fraction of one strip's triangles,
+BALANCE_MAX = 0.4         # or this one when no clean crossing is closer
+SNAP = 0.25               # outline vertices closer than SNAP * h to a cut are moved onto it
 MIN_CROSS = 40.0          # deg, > acos(0.8): refine treats sharper junctions as features
 MIN_TRI_PER_STRIP = 20000
 _QUIET = {"disp": np.inf}
@@ -249,7 +251,8 @@ def balanced_cuts(res, x, w, n, hfun, fixed=None):
     """n-1 cut abscissas at equal cumulative weight, each nudged to cross the
     boundary at >= MIN_CROSS deg, keep outline vertices >= h/2 away, then to
     maximise its shortest piece inside res. A cut moves at most NUDGE and at
-    most BALANCE of one strip's weight; ties go to the balanced position.
+    most BALANCE of one strip's weight (BALANCE_MAX when no clean crossing
+    is closer); ties go to the balanced position.
     Returns cuts, angles, clearances."""
     from shapely.geometry import LineString
     o = np.argsort(x)
@@ -272,33 +275,37 @@ def balanced_cuts(res, x, w, n, hfun, fixed=None):
     for i, c0 in enumerate(c0s):
         best, score, a, b = c0, (-1.0, -1.0, -1.0), 0.0, 0.0
         cand = c0 + np.linspace(-NUDGE, NUDGE, 241)
-        lo, hi = at((i + 1 - BALANCE) / n), at((i + 1 + BALANCE) / n)
-        win = cand[(cand > mids[i]) & (cand < mids[i + 1]) & (cand >= lo) & (cand <= hi)]
-        win = win[np.argsort(np.abs(win - c0), kind="stable")]
-        for c in np.append(c0, win):
-            ang = _crossing_angle(edges, c)
-            if min(ang, MIN_CROSS) < score[0]:
-                continue
-            cl = _clearance(edges, prev, hv, c, fixed, hf)
-            if (min(ang, MIN_CROSS), min(cl, 0.5)) < score[:2]:
-                continue
-            seg = res.intersection(LineString([(c, y0), (c, y1)]))
-            parts = [g for g in getattr(seg, "geoms", [seg]) if g.length > 0]
-            sc = (min(ang, MIN_CROSS), min(cl, 0.5), min(g.length for g in parts) if parts else 0.0)
-            if sc > score:
-                best, score, a, b = c, sc, ang, cl
-        if score[:2] < (MIN_CROSS, 0.5) and len(win):   # the coarse grid misses narrow gaps
-            fine = np.arange(win.min(), win.max(), 2.5)
-            for c in fine[np.argsort(np.abs(fine - c0))]:
+        for frac in (BALANCE, BALANCE_MAX):    # widen only when no clean crossing is near the balanced position
+            lo, hi = at((i + 1 - frac) / n), at((i + 1 + frac) / n)
+            win = cand[(cand > mids[i]) & (cand < mids[i + 1]) & (cand >= lo) & (cand <= hi)]
+            win = win[np.argsort(np.abs(win - c0), kind="stable")]
+            for c in np.append(c0, win):
                 ang = _crossing_angle(edges, c)
                 if min(ang, MIN_CROSS) < score[0]:
                     continue
                 cl = _clearance(edges, prev, hv, c, fixed, hf)
-                sc = (min(ang, MIN_CROSS), min(cl, 0.5))
-                if sc > score[:2]:
-                    best, score, a, b = c, sc + (0.0,), ang, cl
-                    if sc == (MIN_CROSS, 0.5):
-                        break
+                if (min(ang, MIN_CROSS), min(cl, 0.5)) < score[:2]:
+                    continue
+                seg = res.intersection(LineString([(c, y0), (c, y1)]))
+                parts = [g for g in getattr(seg, "geoms", [seg]) if g.length > 0]
+                sc = (min(ang, MIN_CROSS), min(cl, 0.5), min(g.length for g in parts) if parts else 0.0)
+                if sc > score:
+                    best, score, a, b = c, sc, ang, cl
+            if score[:2] < (MIN_CROSS, 0.5) and len(win):   # the coarse grid misses narrow gaps
+                fine = np.arange(max(win.min() - 25.0, lo), min(win.max() + 25.0, hi), 2.5)
+                fine = fine[(fine > mids[i]) & (fine < mids[i + 1])]
+                for c in fine[np.argsort(np.abs(fine - c0))]:
+                    ang = _crossing_angle(edges, c)
+                    if min(ang, MIN_CROSS) < score[0]:
+                        continue
+                    cl = _clearance(edges, prev, hv, c, fixed, hf)
+                    sc = (min(ang, MIN_CROSS), min(cl, 0.5))
+                    if sc > score[:2]:
+                        best, score, a, b = c, sc + (0.0,), ang, cl
+                        if sc == (MIN_CROSS, 0.5):
+                            break
+            if score[:2] >= (MIN_CROSS, 0.5):
+                break
         cuts.append(best)
         angles.append(a)
         clears.append(b)
@@ -346,6 +353,38 @@ def _densify_ring(coords, cuts, hfun, tol=1e-6):
         on = np.any((np.abs(p[0] - cuts) < tol) & (np.abs(q[0] - cuts) < tol))
         out.append(_resample_segment(p, q, hfun) if on else p[None])
     return _drop_near_junctions(np.vstack(out), cuts, hfun, tol)
+
+
+def snap_to_cuts(res, cuts, hfun, frac=SNAP):
+    """Move outline vertices closer than frac * h to a cut onto it (x only),
+    so the cut meets the outline at a vertex instead of a few metres from
+    one. A cut whose snap would make the polygon invalid is left as is.
+    Returns the polygon and the number of vertices moved."""
+    from shapely.geometry import MultiPolygon, Polygon
+    polys = list(getattr(res, "geoms", [res]))
+    rings = [[np.asarray(r.coords) for r in [g.exterior, *g.interiors]] for g in polys]
+    cuts = np.asarray(cuts, float)
+
+    def build(rr):
+        out = [Polygon(r[0], r[1:]) for r in rr]
+        return out[0] if len(out) == 1 else MultiPolygon(out)
+
+    moved = 0
+    for c in cuts:
+        new, n = [], 0
+        for rr in rings:
+            nr = []
+            for r in rr:
+                d = np.abs(r[:, 0] - c)
+                m = (d > 0) & (d < frac * _hval(hfun, r))
+                r = r.copy()
+                r[m, 0] = c
+                n += int(m[:-1].sum())
+                nr.append(r)
+            new.append(nr)
+        if n and build(new).is_valid:
+            rings, moved = new, moved + n
+    return (build(rings) if moved else res), moved
 
 
 def split_strips(res, hfun, cuts):
@@ -533,7 +572,7 @@ def _worker_init(g=None, prog=None):
         pass
 
 
-def _run_pool(func, jobs, workers, feedback, p0, p1, label, weights=None):
+def _run_pool(func, jobs, workers, feedback, p0, p1, label, weights=None, on_result=None):
     """Map func over jobs in a worker pool, reporting progress between p0 and
     p1 and stopping (pool terminated) if the run is canceled. The workers get
     a copy of :data:`_G` (inherited when forked, pickled when spawned).
@@ -550,13 +589,20 @@ def _run_pool(func, jobs, workers, feedback, p0, p1, label, weights=None):
     with ctx.Pool(min(workers, max(len(jobs), 1)), initializer=_worker_init,
                   initargs=(dict(_G), prog)) as pool:
         it = pool.imap_unordered(functools.partial(_tracked, func), list(enumerate(jobs)), chunksize=1)
+        procs = list(getattr(pool, "_pool", []))     # a worker that dies takes its job with it: never wait on it
         while len(out) < len(jobs):
             try:
                 out.append(it.next(timeout=POLL))
+                if on_result is not None:
+                    on_result(out[-1], len(out), len(jobs))
             except mp.TimeoutError:
                 pass
             on_all(float(np.dot(w, np.frombuffer(prog, dtype=float)[:len(jobs)])) / w.sum())
             _check(feedback)
+            dead = [p.exitcode for p in procs if p.exitcode is not None]
+            if dead and len(out) < len(jobs):
+                raise RuntimeError(f"{label}: a worker process stopped unexpectedly (exit code {dead[0]}), "
+                                   "most likely out of memory. Use fewer parallel processes, or 1 (serial).")
     feedback.pushInfo(f"{label}: {len(jobs)} jobs done")
     return out
 
@@ -806,6 +852,7 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
     smood_opts = dict(smood_opts or {})
     from .ortho_merge.constants import DEFAULT_SMALLLINK_THRESHOLD
     smalllink = float(smood_opts.get("smalllink_threshold", DEFAULT_SMALLLINK_THRESHOLD))
+    cmax = float(smood_opts.get("orthogonality_threshold", 0.48))
     t0 = time.time()
 
     res = pslg_polygon(node, edge)
@@ -828,6 +875,9 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
                           f"{np.round(angles, 1).tolist()} deg, clearances {np.round(clears, 2).tolist()} h); "
                           "the repair pass will fix the triangles there.")
     _check(feedback)
+    res, nsnap = snap_to_cuts(res, cuts, hfun)
+    if nsnap:
+        feedback.pushInfo(f"{nsnap} outline vertices within {SNAP:g} h of a cut moved onto it")
     jobs = split_strips(res, hfun, cuts)
     jobs.sort(key=lambda j: -sum(p.area for p in j[1]))
     feedback.setProgress(10)
@@ -847,11 +897,15 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
     _G["strip_est"] = strip_est
     try:
         t1 = time.time()
-        results = _run_pool(_mesh_strip, jobs, workers, feedback, 10, 60, "Strips",
-                            weights=[strip_est[k] for k, _ in jobs])
-        for r in results:
-            for s in r[4]:
+        def strip_done(r, i, n):
+            k, v, tr, tt, notes = r
+            feedback.pushInfo(f"Strip {k} done ({i}/{n}): {len(tr)} triangles; refine {tt[0]:.0f} s, "
+                              f"smooth {tt[1]:.0f} s, smood {tt[2]:.0f} s")
+            for s in notes:
                 feedback.pushWarning(s)
+
+        results = _run_pool(_mesh_strip, jobs, workers, feedback, 10, 60, "Strips",
+                            weights=[strip_est[k] for k, _ in jobs], on_result=strip_done)
         vert, tria, _ = merge([(k, v, t) for k, v, t, _, _ in results])
         vert, tria, nsplit = fix_tjunctions(vert, tria, cuts)
         feedback.pushInfo(f"Strips merged in {time.time() - t1:.0f} s: {len(vert)} nodes, {len(tria)} triangles"
@@ -875,18 +929,18 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
         feedback.pushInfo(f"Band pass around the cuts: {nb} bands in {time.time() - t1:.0f} s")
 
         for it in range(int(repair_rounds)):
-            bad = defects(vert, tria, smalllink, ortho_check=do_smood)
+            bad = defects(vert, tria, smalllink, cmax=cmax, ortho_check=do_smood)
             if not bad.any():
                 break
             t1 = time.time()
             p0 = 85 + 10 * it / repair_rounds
-            vert, tria, nb, notes = patch_pass(vert, tria, _grow(tria, len(vert), bad, 4), workers, feedback,
+            vert, tria, nb, notes = patch_pass(vert, tria, _grow(tria, len(vert), bad, 4 * 2 ** it), workers, feedback,
                                                p0, p0 + 10 / repair_rounds, "Repair pass")
             for s in notes:
                 feedback.pushInfo(s)
             feedback.pushInfo(f"Repair pass {it + 1}: {int(bad.sum())} defective triangles, {nb} patches "
                               f"in {time.time() - t1:.0f} s")
-        bad = defects(vert, tria, smalllink, ortho_check=do_smood)
+        bad = defects(vert, tria, smalllink, cmax=cmax, ortho_check=do_smood)
         if bad.any():
             feedback.pushWarning(f"{int(bad.sum())} triangles still below the quality/orthogonality limits")
     finally:

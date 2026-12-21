@@ -64,7 +64,7 @@ ordinary (temporary or saved) QGIS layer you can inspect before the next step:
 | **1 – Extract water polygon** | bathy raster; coastline level; optional **deep level** (keeps the band `deep < z ≤ coast`, e.g. water shallower than 300 m); optional **extent polygon** (clips the raster *before* extraction — much faster; buffer then ignored); buffer factor (default −0.05) | water polygon layer |
 | **2 – Build element-size raster (hfun)** *(folder)* | one algorithm **per sizing method** (pick the algorithm, see only its parameters): **2a** depth polynomial `a·d²+b·d`; **2b** wavelength `L(T,d)/N` (Hunt 1979, `hfun_wavenumhunt`); **2c** custom Python (`d`,`x`,`y`,`np`). All share: optional **Water polygon (stage 1)** to limit computation to that area + buffer (much faster than the whole raster), detail polygons, min/max/detail size, gradient and **buffer** (m, −1 = automatic) | GeoTIFF, pixel = element size (m) |
 | **3 – Resample boundary to element size** | water polygon (1), hfun raster (2) | boundary **edges** line layer, styled with visible vertex markers (editable) |
-| **4 – Generate mesh from boundary** | **edges layer (3) — editable: move/delete/add segments first**, hfun raster (2), bathy raster; kind = delaunay/delfront; smooth; optional **smood** (+ *merge small links*, only if triangle-only smood can't remove the last small flow links; + *merge the remaining problematic elements during recovery*, see below) | UGRID NetCDF → mesh layer |
+| **4 – Generate mesh from boundary** | **edges layer (3) — editable: move/delete/add segments first**, hfun raster (2), bathy raster; kind = delaunay/delfront; smooth; optional **smood** (+ *merge small links*, only if triangle-only smood can't remove the last small flow links; + *merge the remaining problematic elements during recovery*, see below); advanced **Parallel processes** (1 = serial, −1 = all CPU cores, see below) | UGRID NetCDF → mesh layer |
 | **5 – Generate boundary conditions** | mesh layer (4); depth threshold (default 20 m) | one **line layer** with a `btype` attribute — **open** / **closed** / **island** — styled by type with visible vertex dots, **editable** (move vertices, or change `btype` to reclassify a segment) |
 | **6 – Export** *(folder)* — **6a** plain UGRID, **6b** UGRID + open BC, **6c** ADCIRC `.grd` | **6a** (default): mesh layer (4) only → `.nc`, no boundary files, no boundary layer needed. **6b**: mesh (4) **+ boundary conditions (5, required)** → `.nc` and, from the `open` features, `Boundary01.pli` / `Riemann.bc` / `FlowFM_bnd.ext`. **6c**: mesh (4) + boundary conditions (5, required) → `.grd` with open/land loops (`open`→open, `closed`+`island`→land), snapping each boundary vertex back to the nearest mesh node so stage-5 edits are honoured | `.nc` / `.nc` + Delft3D-FM BC / `.grd` |
 
@@ -73,6 +73,18 @@ reshape the domain before meshing; likewise stage 6 rebuilds the boundary
 classification from the (possibly edited) stage-5 lines, so you can hand-correct
 which segments are open / closed / island before exporting. The stages also
 chain in the **Graphical Modeler**.
+
+**Parallel processes** (stage 4 and the all-in-one run, advanced
+parameters): above 1, the domain is cut into strips of about the same estimated
+number of triangles, meshed, smoothed and orthogonalised at the same time in
+separate Python processes, then merged; the cut interfaces are re-smoothed.
+−1 uses every available CPU core. It works on Windows, macOS and Linux and
+falls back to the serial mesher, with a message in the log, when no worker
+process can be started, when the domain is too small to split (each strip
+needs about 20 000 triangles) or, on Windows and macOS, when a custom Python size function (2c)
+cannot be sent to the worker processes. The mesh follows the same size
+function as a serial run but is not node-for-node identical. The workers'
+own logs are not shown; the log reports each stage once it is done.
 
 Every step is its own numbered folder under **BlueMesh2D** (`1 - Extract water
 polygon`, `2 - Build element-size raster (hfun)` with 2a/2b/2c inside, `3 -

@@ -9,6 +9,7 @@ import pytest
 from scipy.interpolate import RegularGridInterpolator
 
 import bluemesh2d.parallel as par
+from bluemesh2d.feedback import _NullFeedback
 from bluemesh2d.hfun_util.smooth_and_precomput import (
     GridSizeFunction, smooth_precomput_hfun,
 )
@@ -135,3 +136,15 @@ def test_minus_one_workers_means_all_available_cores(monkeypatch):
     assert par.resolve_workers(4) == 4
     with pytest.raises(ValueError):
         par.resolve_workers(-2)
+
+
+def _die(job):
+    import os
+    if job == 1:
+        os._exit(3)
+    return job
+
+
+def test_a_dead_worker_stops_the_run_instead_of_hanging():
+    with pytest.raises(RuntimeError, match="exit code 3"):
+        par._run_pool(_die, [0, 1, 2], 2, _NullFeedback(), 0, 10, "Test")
