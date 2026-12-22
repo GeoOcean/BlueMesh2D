@@ -82,3 +82,45 @@ def test_option_defaults():
     opts = makeopt_smood({})
     assert opts["recovery_merge_small_links"] is True
     assert opts["recovery_merge_from_iter"] == 2
+
+
+def _criteria(vert, tria, smalllink=0.12):
+    from bluemesh2d.ortho_merge.ortho_merge_iter import dual_criteria_on_fan_mesh
+    tria = np.asarray(tria, dtype=np.int64)
+    return dual_criteria_on_fan_mesh(np.asarray(vert, float), tria, np.arange(len(tria)),
+                                     np.zeros(len(tria), bool), cosphi_threshold=0.48,
+                                     removesmalllinkstrsh=smalllink, jsferic=0)
+
+
+def _channel():
+    import os
+    d = np.load(os.path.join(os.path.dirname(__file__), "reference", "smood_small_link_channel.npz"))
+    return d["vert"].astype(float), d["tria"].astype(np.int64), d["fixed"].astype(np.int64)
+
+
+def test_triangle_output_has_no_small_link_hidden_in_a_split_quad():
+    """A narrow channel (Elkut mesh) where smood clears a small link by
+    merging two triangles into a quad: the triangles it returns must not
+    bring the link back when the quad is split again."""
+    from bluemesh2d.smood import smood
+    vert, tria, fixed = _channel()
+    assert _criteria(vert, tria)[2] == 1
+    v2, _, t2, _ = smood(vert.copy(), None, tria.copy(), np.ones((len(tria), 1), int),
+                         {"disp": np.inf, "smalllink_threshold": 0.12}, fixed=fixed)
+    ok, max_c, n_small = _criteria(v2, t2)
+    assert n_small == 0 and max_c <= 0.48 and ok
+    np.testing.assert_array_equal(v2[fixed], vert[fixed])
+
+
+def test_small_link_node_move_keeps_criteria_and_pinned_nodes():
+    from bluemesh2d.smood import _move_small_link_nodes
+    vert, tria, fixed = _channel()
+    v2 = _move_small_link_nodes(vert, tria, fixed, 0.12, 0.48, 0)
+    moved = np.where((v2 != vert).any(1))[0]
+    assert len(moved) == 1 and moved[0] not in fixed
+    ok, max_c, n_small = _criteria(v2, tria)
+    assert n_small == 0 and max_c <= 0.48
+    a, b, c = (v2[tria[:, i]] for i in range(3))
+    assert (np.cross(b - a, c - a) > 0).all() == (np.cross(vert[tria[:, 1]] - vert[tria[:, 0]],
+                                                           vert[tria[:, 2]] - vert[tria[:, 0]]) > 0).all()
+    assert np.array_equal(_move_small_link_nodes(v2, tria, fixed, 0.12, 0.48, 0), v2)

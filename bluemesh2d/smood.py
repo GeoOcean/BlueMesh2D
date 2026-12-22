@@ -220,10 +220,15 @@ def _ortho_merge_pipeline(vert, conn, tria, tnum, opts, fixed=None):
         quad_face_mask_for_dual = np.zeros(tria_out.shape[0], dtype=bool)
     else:
         tnum_out = np.asarray(new_parts, dtype=np.int64).reshape(-1, 1)
-        tri_origin_face_id_for_dual = np.asarray(
-            tri_origin_face_id_export, dtype=np.int64
-        )
-        quad_face_mask_for_dual = quad_face_mask_export
+        # The quads were split back into triangles: check the triangles that
+        # are returned, whose split diagonals are flow links again.
+        tri_origin_face_id_for_dual = np.arange(tria_out.shape[0], dtype=np.int64)
+        quad_face_mask_for_dual = np.zeros(tria_out.shape[0], dtype=bool)
+
+    if tria_out.size > 0:
+        vert_out = _move_small_link_nodes(
+            vert_out, tria_out, fixed, smalllink_trsh,
+            float(opts.get("orthogonality_threshold", 0.48)), jsferic)
 
     # Optional post-pass: enforce dual criteria on the final triangle output.
     # This addresses cases where outer-cycle stats are good but exported triangle
@@ -284,6 +289,84 @@ def _ortho_merge_pipeline(vert, conn, tria, tnum, opts, fixed=None):
             tria_out = ortho_res.tria
 
     return np.asarray(vert_out, dtype=np.float64), conn, tria_out, tnum_out
+
+
+def _move_small_link_nodes(vert, tria, fixed, smalllink, cosmax, jsferic):
+    """Clear small flow links left in a triangle mesh by moving one free end
+    of the link a little. A move is kept only when no triangle of the moved
+    node's fan flips and every edge of that fan then passes both criteria
+    (no small link, |cos phi| <= cosmax). Boundary and fixed nodes never
+    move. Returns vert."""
+    from .ortho_merge import orthogonalize as ortho
+    from .ortho_merge.geometry import build_edges_from_tria
+
+    vert = np.asarray(vert, dtype=np.float64).copy()
+    tria = np.asarray(tria, dtype=np.int64)
+
+    def bad_edges(v, t):
+        en, ef = build_edges_from_tria(t)
+        _, small = ortho.compute_small_links_from_arrays(
+            v[:, 0], v[:, 1], t, en, ef, removesmalllinkstrsh=smalllink,
+            edge_indices=np.arange(len(en)), jsferic=jsferic)
+        _, _, cs = ortho.compute_cosphi_abs_from_arrays(
+            v[:, 0], v[:, 1], t, en, ef, use_file_centers=False,
+            use_circumcenter_3d=True, jsferic=jsferic)
+        bad = np.nan_to_num(np.asarray(cs, float)) > cosmax + 1.0e-9
+        bad[np.asarray(small, int)] = True
+        return en, ef, bad, np.asarray(small, int)
+
+    def signed(v, t):
+        a, b, c = v[t[:, 0]], v[t[:, 1]], v[t[:, 2]]
+        return (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+
+    en, ef = build_edges_from_tria(tria)
+    _, small = ortho.compute_small_links_from_arrays(
+        vert[:, 0], vert[:, 1], tria, en, ef, removesmalllinkstrsh=smalllink,
+        edge_indices=np.arange(len(en)), jsferic=jsferic)
+    small = np.asarray(small, int)
+    if small.size == 0:
+        return vert
+    locked = np.zeros(len(vert), dtype=bool)
+    locked[en[ef[:, 1] < 0].ravel()] = True
+    if fixed is not None and len(fixed):
+        locked[np.asarray(fixed, dtype=int)] = True
+    flat = tria.ravel()
+    order = np.argsort(flat, kind="stable")
+    ptr = np.searchsorted(flat[order], np.arange(len(vert) + 1))
+    ang = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+    dirs = np.column_stack([np.cos(ang), np.sin(ang)])
+    for e in small:
+        for p in en[e]:
+            if locked[p]:
+                continue
+            fan = order[ptr[p]:ptr[p + 1]] // 3
+            near = np.unique(np.concatenate([order[ptr[n]:ptr[n + 1]] // 3 for n in np.unique(tria[fan])]))
+            nodes, loc = np.unique(tria[near], return_inverse=True)
+            loc = loc.reshape(-1, 3)
+            v = vert[nodes]
+            ip = int(np.searchsorted(nodes, p))
+            lfan = np.where(np.isin(near, fan))[0]
+            sg = np.sign(signed(v, loc[lfan]))
+            lmin = min(np.hypot(*(v[loc[lfan]] - v[ip]).reshape(-1, 2).T)[
+                np.hypot(*(v[loc[lfan]] - v[ip]).reshape(-1, 2).T) > 0])
+            p0 = v[ip].copy()
+            done = False
+            for d in (0.02, 0.05, 0.1, 0.2):
+                for u in dirs:
+                    v[ip] = p0 + d * lmin * u
+                    if np.any(np.sign(signed(v, loc[lfan])) != sg):
+                        continue
+                    len_, lef, lbad, _ = bad_edges(v, loc)
+                    touch = np.isin(lef, lfan).any(1) & (lef >= 0).all(1)
+                    if not lbad[touch].any():
+                        vert[p] = v[ip]
+                        done = True
+                        break
+                if done:
+                    break
+            if done:
+                break
+    return vert
 
 
 def smood(
