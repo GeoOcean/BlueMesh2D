@@ -32,9 +32,14 @@ from .feedback import STAGE_WEIGHTS, _check, _StageProgress, count_fraction
 NUDGE = 6000.0            # m, how far a cut may move from its balanced position
 BALANCE = 0.25            # ... and at most this fraction of one strip's triangles,
 BALANCE_MAX = 0.4         # or this one when no clean crossing is closer
+SEAM = 4.0               # the seams re-meshed after the merge reach SEAM * h from each cut
 SNAP = 0.25               # outline vertices closer than SNAP * h to a cut are moved onto it
 MIN_CROSS = 40.0          # deg, > acos(0.8): refine treats sharper junctions as features
+SNAP_MIN_ANGLE = 20.0     # deg, snap/drop may not leave a sharper corner between the cut and the outline (refine loops on ~2 deg)
+SNAP_FORCE = 0.1          # x h, an outline vertex this close to a cut is always snapped onto it
 MIN_TRI_PER_STRIP = 20000
+# time shares inside a strip (Elkut, 3.1 M triangles in 24 strips, one smood cycle)
+STRIP_WEIGHTS = {"refine": 0.32, "smooth": 0.41, "smood": 0.27}
 _QUIET = {"disp": np.inf}
 _G = {}                   # shared job data, handed to each pool's workers at start-up
 _PY_NAME = re.compile(r"^python(\d+(\.\d+)?)?w?(\.exe)?$", re.IGNORECASE)
@@ -328,14 +333,36 @@ def _resample_segment(p, q, hfun):
 
 
 def _drop_near_junctions(r, cuts, hfun, tol=1e-6):
-    """Drop outline vertices closer than h/2 to a cut/outline junction."""
+    """Drop outline vertices closer than h/2 to a cut/outline junction, unless
+    the chord that replaces them would meet the cut at less than SNAP_MIN_ANGLE
+    or cross the rest of the ring."""
+    import shapely
     oncut = np.array([np.any(np.abs(cuts - x) < tol) for x in r[:, 0]])
     n, drop = len(r), np.zeros(len(r), bool)
+    segs = shapely.linestrings(np.stack([r, np.roll(r, -1, axis=0)], 1))
+    tree = shapely.STRtree(segs)
+
+    def crosses(a, b, removed):
+        """The chord r[a]-r[b] meets a kept ring segment elsewhere than at its ends."""
+        chord = shapely.LineString([r[a], r[b]])
+        ends = shapely.MultiPoint([r[a], r[b]]).buffer(tol)
+        for e in tree.query(chord, predicate="intersects"):
+            if e not in removed and not ends.contains(shapely.intersection(chord, segs[e])):
+                return True
+        return False
+
     for j in np.where(oncut)[0]:
         h = float(_hval(hfun, r[j][None])[0])
         for step in (1, -1):
             i = (j + step) % n
             while not oncut[i] and not drop[i] and np.hypot(*(r[i] - r[j])) < 0.5 * h and (~drop).sum() > 4:
+                dx, dy = np.abs(r[(i + step) % n] - r[j])
+                if dx > tol and np.degrees(np.arctan2(dx, dy)) < SNAP_MIN_ANGLE:
+                    break
+                k = (i + step) % n
+                run = [(m if step == 1 else (m - 1) % n) for m in _between(j, k, step, n)]
+                if crosses(j, k, set(run)):
+                    break
                 drop[i] = True
                 i = (i + step) % n
     for run in np.split(np.arange(n), np.where(oncut)[0]):   # keep one vertex of a fully dropped run
@@ -346,19 +373,76 @@ def _drop_near_junctions(r, cuts, hfun, tol=1e-6):
     return r[~drop]
 
 
-def _densify_ring(coords, cuts, hfun, tol=1e-6):
+def _between(j, k, step, n):
+    """Ring indices from j to k (j included, k excluded) in direction step."""
+    out, m = [], j
+    while m != k:
+        out.append(m)
+        m = (m + step) % n
+    return out
+
+
+def _densify_ring(coords, cuts, hfun, tol=1e-6, drop=True):
     c = np.asarray(coords)[:-1]
     out = []
     for p, q in zip(c, np.roll(c, -1, axis=0)):
         on = np.any((np.abs(p[0] - cuts) < tol) & (np.abs(q[0] - cuts) < tol))
         out.append(_resample_segment(p, q, hfun) if on else p[None])
-    return _drop_near_junctions(np.vstack(out), cuts, hfun, tol)
+    return _drop_near_junctions(np.vstack(out), cuts, hfun, tol) if drop else np.vstack(out)
+
+
+def _snap_mask(r, c, h, frac):
+    """Vertices of the open ring r to move onto x = c. Candidates are closer
+    than frac * h; in each run of consecutive candidates one stretch moves,
+    the one whose end edges meet the cut at the widest angle (largest stretch
+    on ties). A stretch is moved only if that angle is >= SNAP_MIN_ANGLE,
+    unless the run holds a vertex closer than SNAP_FORCE * h: that gap to the
+    cut (whose edges the strips may not split) is never meshed, so the stretch
+    then always covers it."""
+    k = len(r)
+    d = np.abs(r[:, 0] - c)
+    cand = (d > 0) & (d < frac * h)
+    force = cand & (d < SNAP_FORCE * h)
+    m = np.zeros(k, bool)
+    if not cand.any() or cand.all():
+        return m
+    idx = (np.arange(k) + int(np.argmin(cand))) % k
+    cc = cand[idx]
+    i = 0
+    while i < k:
+        if not cc[i]:
+            i += 1
+            continue
+        j = i
+        while j < k and cc[j]:
+            j += 1
+        run = idx[i:j]
+
+        def end_angle(p, q):
+            return 90.0 if d[q] == 0 else float(np.degrees(np.arctan2(d[q], abs(r[q, 1] - r[p, 1]))))
+        A = np.array([end_angle(p, (p - 1) % k) if a == 0 else end_angle(p, run[a - 1]) for a, p in enumerate(run)])
+        B = np.array([end_angle(p, (p + 1) % k) if b == len(run) - 1 else end_angle(p, run[b + 1])
+                      for b, p in enumerate(run)])
+        a, b = np.meshgrid(np.arange(len(run)), np.arange(len(run)), indexing="ij")
+        ok = a <= b
+        f = np.where(force[run])[0]
+        if len(f):
+            ok &= (a <= f[0]) & (b >= f[-1])
+        ang = np.minimum(A[a], B[b])
+        sc = np.where(ok, np.minimum(ang, SNAP_MIN_ANGLE) * 1e6 + (b - a + 1) * 1e2 + ang * 1e-3, -np.inf)
+        ia, ib = np.unravel_index(int(np.argmax(sc)), sc.shape)
+        if len(f) or ang[ia, ib] >= SNAP_MIN_ANGLE:
+            m[run[ia:ib + 1]] = True
+        i = j
+    return m
 
 
 def snap_to_cuts(res, cuts, hfun, frac=SNAP):
     """Move outline vertices closer than frac * h to a cut onto it (x only),
     so the cut meets the outline at a vertex instead of a few metres from
-    one. A cut whose snap would make the polygon invalid is left as is.
+    one. Which vertices move is chosen by :func:`_snap_mask` (no corner
+    sharper than SNAP_MIN_ANGLE unless a vertex lies within SNAP_FORCE * h),
+    and a cut whose snap would make the polygon invalid is left as is.
     Returns the polygon and the number of vertices moved."""
     from shapely.geometry import MultiPolygon, Polygon
     polys = list(getattr(res, "geoms", [res]))
@@ -375,8 +459,8 @@ def snap_to_cuts(res, cuts, hfun, frac=SNAP):
         for rr in rings:
             nr = []
             for r in rr:
-                d = np.abs(r[:, 0] - c)
-                m = (d > 0) & (d < frac * _hval(hfun, r))
+                m = np.append(_snap_mask(r[:-1], c, _hval(hfun, r[:-1]), frac), False)
+                m[-1] = m[0]
                 r = r.copy()
                 r[m, 0] = c
                 n += int(m[:-1].sum())
@@ -395,9 +479,16 @@ def split_strips(res, hfun, cuts):
     jobs = []
     for k in range(len(xs) - 1):
         part = res.intersection(box(xs[k], y0 - 1, xs[k + 1], y1 + 1))
-        polys = [Polygon(_densify_ring(g.exterior.coords, cuts, hfun),
-                         [_densify_ring(r.coords, cuts, hfun) for r in g.interiors])
-                 for g in getattr(part, "geoms", [part]) if g.geom_type == "Polygon" and g.area > 0]
+        polys = []
+        for g in getattr(part, "geoms", [part]):
+            if g.geom_type != "Polygon" or g.area <= 0:
+                continue
+            p = Polygon(_densify_ring(g.exterior.coords, cuts, hfun),
+                        [_densify_ring(r.coords, cuts, hfun) for r in g.interiors])
+            if not p.is_valid:              # the junction chords made it cross itself
+                p = Polygon(_densify_ring(g.exterior.coords, cuts, hfun, drop=False),
+                            [_densify_ring(r.coords, cuts, hfun, drop=False) for r in g.interiors])
+            polys.append(p)
         jobs.append((k, polys))
     return jobs
 
@@ -512,6 +603,22 @@ def _tri_keys(v, t):
     return np.array([hash(r.tobytes()) for r in k], np.int64)
 
 
+def defect_counts(vert, tria, smalllink, qmin=0.5, cmax=0.49, ortho_check=True):
+    """(triangles with q < qmin, links with |cos phi| > cmax, small flow links)."""
+    nq = int((_quality(vert, tria) < qmin).sum())
+    if not ortho_check:
+        return nq, 0, 0
+    import bluemesh2d.ortho_merge.orthogonalize as ortho
+    from bluemesh2d.ortho_merge.geometry import build_edges_from_tria
+    en, ef = build_edges_from_tria(tria)
+    _, _, cs = ortho.compute_cosphi_abs_from_arrays(vert[:, 0], vert[:, 1], tria, en, ef, use_file_centers=False,
+                                                    use_circumcenter_3d=True, jsferic=0)
+    n, _ = ortho.compute_small_links_from_arrays(vert[:, 0], vert[:, 1], tria, en, ef,
+                                                 removesmalllinkstrsh=smalllink,
+                                                 edge_indices=np.arange(len(en)), jsferic=0)
+    return nq, int((np.nan_to_num(np.asarray(cs, float)) > cmax).sum()), int(n)
+
+
 def defects(vert, tria, smalllink, qmin=0.5, cmax=0.49, ortho_check=True):
     """Triangles with q < qmin, or (ortho_check) on an edge with |cos phi| >
     cmax or a small flow link."""
@@ -622,12 +729,11 @@ def _mesh_strip(args):
     t = np.zeros(3)
     sink = io.StringIO()
     est = _G.get("strip_est", {}).get(k)
-    weights = {"refine1": 0.5 * STAGE_WEIGHTS["refine"], "refine2": 0.5 * STAGE_WEIGHTS["refine"]}
+    weights = {"refine1": 0.5 * STRIP_WEIGHTS["refine"], "refine2": 0.5 * STRIP_WEIGHTS["refine"]}
     if _G["do_smooth"]:
-        weights["smooth"] = STAGE_WEIGHTS["smooth"]
+        weights["smooth"] = STRIP_WEIGHTS["smooth"]
     if _G["do_smood"]:
-        # the strips run fewer smood cycles than a serial run (default 4)
-        weights["smood"] = STAGE_WEIGHTS["smood"] * min(1.0, _G["strip_smood_iter"] / 4.0)
+        weights["smood"] = STRIP_WEIGHTS["smood"] * _G["strip_smood_iter"]
     area = sum(p.area for p in polys) or 1.0
     a_done = 0.0
     for poly in polys:
@@ -710,72 +816,374 @@ def _mesh_strip(args):
     return k, v, tr, t, notes
 
 
-def _patch_job(args):
+def _straight_outline_nodes(v, bnd, outline, keep):
+    """Patch-border nodes that only split a straight piece of the domain
+    outline: both their border edges are outline edges, in line."""
+    deg = np.bincount(bnd.ravel(), minlength=len(v))
+    on = np.zeros(len(v), int)
+    np.add.at(on, bnd[outline].ravel(), 1)
+    cand = np.where((deg == 2) & (on == 2))[0]
+    cand = cand[~np.isin(cand, keep)]
+    if len(cand) == 0:
+        return cand
+    nb = {}
+    for a, b in bnd[outline]:
+        nb.setdefault(a, []).append(b)
+        nb.setdefault(b, []).append(a)
+    out = []
+    for n in cand:
+        p, q = nb[n]
+        d1, d2 = v[p] - v[n], v[q] - v[n]
+        l1, l2 = np.hypot(*d1), np.hypot(*d2)
+        if abs(d1[0] * d2[1] - d1[1] * d2[0]) <= 1e-9 * l1 * l2 and np.dot(d1, d2) < 0:
+            out.append(n)
+    return np.asarray(out, int)
+
+
+def _coast():
+    """Input outline rings (before snapping) as shapely lines, with a search tree."""
+    if "_coast" not in _G:
+        import shapely
+        lines = [shapely.LineString(r) for r in _G.get("rings", [])]
+        _G["_coast"] = (lines, shapely.STRtree(lines) if lines else None)
+    return _G["_coast"]
+
+
+def _coast_path(chain, hfun, closed=False):
+    """Input outline vertices replacing the outline piece chain ((n, 2), end
+    nodes included): those between the projections of its end nodes (both
+    excluded), the way round that keeps closest to the piece; for a closed
+    loop, the whole nearest ring. Vertices closer than 0.3 h to an end node
+    are left out. None when the piece is not within 0.6 h of one ring."""
+    import shapely
+    lines, tree = _coast()
+    if tree is None:
+        return None
+    h = _hval(hfun, chain)
+    near = [set(tree.query(shapely.Point(p).buffer(0.6 * hh)).tolist()) for p, hh in zip(chain[[0, -1]], h[[0, -1]])]
+    for i in sorted(near[0] & near[1]):
+        ring = lines[i]
+        if np.any(shapely.distance(shapely.points(chain), ring) > 0.6 * h):
+            continue
+        r = np.asarray(ring.coords)
+        if closed:
+            return _split_long(r, hfun)[:-1]
+        s = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(r, axis=0).T))])
+        L = s[-1]
+        rv, sv = r[:-1], s[:-1]
+        pa, pb = chain[0], chain[-1]
+        sa, sb = ring.project(shapely.Point(pa)), ring.project(shapely.Point(pb))
+        best = None
+        for u, span in (((sv - sa) % L, (sb - sa) % L), ((sa - sv) % L, (sa - sb) % L)):
+            sel = np.where((u > 0) & (u < span))[0]
+            pts = rv[sel[np.argsort(u[sel])]]
+            path = shapely.LineString(np.vstack([pa, pts, pb]))
+            dev = float(np.max(shapely.distance(shapely.points(chain), path)))
+            if best is None or dev < best[0]:
+                best = (dev, pts)
+        if best[0] > 0.6 * h.max():
+            continue
+        pts = best[1]
+        if len(pts):
+            pts = pts[(np.hypot(*(pts - pa).T) > 0.3 * h[0]) & (np.hypot(*(pts - pb).T) > 0.3 * h[-1])]
+        return _split_long(np.vstack([pa, pts, pb]), hfun)[1:-1]
+    return None
+
+
+def _split_long(path, hfun):
+    """path ((n, 2), open) with each segment split in equal pieces of about h."""
+    out = [path[:1]]
+    s = np.linspace(0, 1, 9)[:, None]
+    for p0, p1 in zip(path[:-1], path[1:]):
+        L = np.hypot(*(p1 - p0))
+        h = float(np.min(_hval(hfun, p0 + s * (p1 - p0))))
+        m = max(1, int(np.ceil(L / h - 0.2)))
+        out.append(p0 + (p1 - p0) * (np.arange(1, m + 1) / m)[:, None])
+    return np.vstack(out)
+
+
+def _remesh(v, t, bnd, outline, keep, hfun, obstacles=None):
+    """Triangulate the patch again inside its border. The patch's pieces of
+    the domain outline are replaced by the input outline between the same end
+    nodes (undoing the chords cut near the strip cuts), and kept as they are
+    where that fails or would overlap the mesh around (obstacles: (m, 3, 2)
+    triangles); kept pieces drop the nodes that only split a straight piece,
+    which is split again for the size function. Other border nodes are kept.
+    keep: local nodes that must stay (fixed points).
+    Returns vert, tria, border edges."""
+    import shapely
+    from bluemesh2d.refine import refine
+    drop = set(_straight_outline_nodes(v, bnd, outline, keep).tolist())
+    keepset = set(np.asarray(keep, int).tolist())
+    onb = {}
+    for (a, b), o in zip(bnd.tolist(), outline):
+        if o:
+            onb.setdefault(a, []).append(b)
+            onb.setdefault(b, []).append(a)
+    deg = np.bincount(bnd.ravel(), minlength=len(v))
+    ends = [n for n, m in onb.items() if len(m) == 1 or deg[n] != 2]
+    chains, used = [], set()
+
+    def walk(a, b):
+        ch = [a, b]
+        used.add((min(a, b), max(a, b)))
+        while ch[-1] not in ends and ch[-1] != ch[0]:
+            nx = [m for m in onb[ch[-1]] if (min(ch[-1], m), max(ch[-1], m)) not in used]
+            if not nx:
+                break
+            used.add((min(ch[-1], nx[0]), max(ch[-1], nx[0])))
+            ch.append(nx[0])
+        return ch
+
+    for a in ends:
+        for b in onb[a]:
+            if (min(a, b), max(a, b)) not in used:
+                chains.append(walk(a, b))
+    for a in list(onb):
+        for b in onb[a]:
+            if (min(a, b), max(a, b)) not in used:
+                chains.append(walk(a, b))
+
+    cand = [None] * len(chains)
+    for i, ch in enumerate(chains):
+        closed = ch[0] == ch[-1]
+        if not keepset.intersection(ch[1:-1] if not closed else ch):
+            c = _coast_path(v[ch], hfun, closed)
+            if c is not None and (len(c) >= 3 or not closed):
+                cand[i] = c
+    ob = None
+    if obstacles is not None and len(obstacles):
+        ob = shapely.union_all(shapely.polygons(obstacles))
+
+    def build(use):
+        pts, idx, edges = [], {}, []
+
+        def node(n):
+            if n not in idx:
+                idx[n] = len(pts)
+                pts.append(v[n])
+            return idx[n]
+
+        def add_path(ids):
+            edges.extend(zip(ids[:-1], ids[1:]))
+
+        for (a, b), o in zip(bnd.tolist(), outline):
+            if not o:
+                edges.append((node(a), node(b)))
+        for i, ch in enumerate(chains):
+            if i in use:
+                new = cand[i]
+                if ch[0] == ch[-1]:
+                    ids = [len(pts) + j for j in range(len(new))]
+                    pts.extend(new)
+                    add_path(ids + [ids[0]])
+                else:
+                    ids = [node(ch[0])] + [len(pts) + j for j in range(len(new))]
+                    pts.extend(new)
+                    add_path(ids + [node(ch[-1])])
+                continue
+            ids = [node(ch[0])]                  # keep the piece, re-splitting straight runs
+            run = []
+            for n in ch[1:]:
+                if n in drop and n != ch[-1]:
+                    run.append(n)
+                    continue
+                p0, p1 = np.asarray(pts[ids[-1]]), v[n]
+                if run:
+                    L = np.hypot(*(p1 - p0))
+                    s = np.linspace(0, 1, 9)[:, None]
+                    h = float(np.min(_hval(hfun, p0 + s * (p1 - p0))))
+                    m = max(1, int(np.ceil(L / h - 0.2)))
+                    for j in range(1, m):
+                        pts.append(p0 + (p1 - p0) * j / m)
+                        ids.append(len(pts) - 1)
+                    run = []
+                ids.append(node(n))
+            add_path(ids)
+        pv, pe = np.asarray(pts, float), np.asarray(edges, int)
+        segs = shapely.linestrings(pv[pe])
+        if not shapely.is_simple(shapely.multilinestrings(segs)):
+            raise ValueError("new patch border crosses itself")
+        nb = {}
+        for a, b in pe.tolist():
+            nb.setdefault(a, []).append(b)
+            nb.setdefault(b, []).append(a)
+        if any(len(m) != 2 for m in nb.values()):
+            raise ValueError("patch border is not made of closed loops")
+        region, seen = None, set()
+        for s0 in nb:                           # even-odd: the loops' symmetric difference
+            if s0 in seen:
+                continue
+            loop, prev, cur = [s0], None, s0
+            seen.add(s0)
+            while True:
+                nx = nb[cur][0] if nb[cur][0] != prev else nb[cur][1]
+                if nx == s0:
+                    break
+                loop.append(nx)
+                seen.add(nx)
+                prev, cur = cur, nx
+            p = shapely.Polygon(pv[loop])
+            region = p if region is None else region.symmetric_difference(p)
+        area = float(region.area) if region is not None else 0.0
+        if area <= 0:
+            raise ValueError("new patch border encloses nothing")
+        if use and ob is not None and region.intersection(ob).area > 1e-6 * area:
+            raise ValueError("restored outline overlaps the mesh around the patch")
+        for n in keep:
+            node(n)
+        return np.asarray(pts, float), pe, area
+
+    use = {i for i, c in enumerate(cand) if c is not None}
+    try:
+        pv, pe, area = build(use)
+    except ValueError:                      # restore the pieces one by one, keeping those that fit
+        ok = set()
+        for i in sorted(use):
+            try:
+                build(ok | {i})
+                ok.add(i)
+            except ValueError:
+                pass
+        use = ok
+        pv, pe, area = build(use)
+    restored = len(use)
+    with contextlib.redirect_stdout(io.StringIO()):
+        vert, etri, tria, tnum = refine(pv, pe, [np.arange(len(pe))],
+                                        {"kind": _G["kind"], "ref1": "preserve", **_QUIET}, hfun)
+    if len(tria) == 0:
+        raise ValueError("refine gave no triangle")
+    if abs(_area(vert, tria).sum() - area) > 1e-6 * area:
+        raise ValueError("re-meshed area does not match the new border")
+    u, c = np.unique(_edges(tria), axis=0, return_counts=True)
+    return vert, tria, u[c == 1], area, restored
+
+
+def _score(v, t):
+    """(defective triangles, -min quality): lower is better."""
+    if len(t) == 0:
+        return (0, 0.0)
+    bad = defects(v, t, _G["smalllink"], cmax=_G["cmax"], ortho_check=_G["do_smood"])
+    return (int(bad.sum()), -float(_quality(v, t).min()))
+
+
+def _patch_job(args, remesh=False):
     """smooth on one patch (its border and the fixed points pinned), then
-    smood on the patch plus its pinned ghost ring."""
+    smood on the patch plus its pinned ghost ring. With remesh, the patch is
+    first triangulated again (see :func:`_remesh`).
+
+    Of the input, the re-meshed, the smoothed and the smoothed+smood patch,
+    the last one is kept whose patch + ghost ring has no more defective
+    triangles than the best one before it, so a patch never gets worse."""
     from bluemesh2d.smood import smood
     from bluemesh2d.smooth import smooth
-    k, sub, gh = args
+    k, sub, gh, oe, obs = args
     vert, fixed_pts, notes = _G["vert"], _G["fixed"], []
     sink = io.StringIO()
     nodes, t, bnd = _submesh(sub[~gh])
     v = vert[nodes]
-    border = bnd[np.isin(nodes[bnd], _G["inner"]).all(1)]
     weights = {}
+    if remesh:
+        weights["refine"] = STAGE_WEIGHTS["refine"]
     if _G["do_smooth"]:
         weights["smooth"] = STAGE_WEIGHTS["smooth"]
     if _G["do_smood"]:
         weights["smood"] = STAGE_WEIGHTS["smood"]
     bar = _worker_progress(weights or {"none": 1.0})
+    ghost = None
+    if gh.any():
+        gnodes, gt, _ = _submesh(sub[gh])
+        ghost = (vert[gnodes], gt)
+
+    def with_ghost(v, t):
+        if ghost is None:
+            return v, t
+        vv, tt, _ = merge([(0, v, t), (1, *ghost)])
+        return vv, tt
+
+    def score(v, t):
+        return _score(*with_ghost(v, t))
+
+    a0 = _area(v, t).sum()
+    best = (v, t, score(v, t), "input")
+    last = "input"
+
+    def offer(v, t, what):
+        nonlocal best, last
+        last = what
+        s, b = score(v, t), best[2]
+        if s[0] < b[0] or (s[0] == b[0] and (s[0] == 0 or s[1] <= b[1])):
+            best = (v, t, s, what)
+
     t0 = time.time()
+    if remesh:
+        key = {n: i for i, n in enumerate(nodes)}
+        ok = {(min(key[a], key[b]), max(key[a], key[b])) for a, b in oe.tolist()}
+        outline = np.array([(min(a, b), max(a, b)) in ok for a, b in bnd.tolist()], bool)
+        keep = _locate(v, fixed_pts)
+        try:
+            v1, t1_, b1, a1_, _ = _remesh(v, t, bnd, outline, keep, _G["hfun"], obs)
+            v, t, bnd, a0 = v1, t1_, b1, a1_
+            offer(v, t, "re-mesh")
+        except (ValueError, RuntimeError, IndexError) as err:
+            notes.append(f"patch {k}: re-mesh failed ({str(err)[:120]})")
+        bar.done("refine")
     if _G["do_smooth"]:
-        a0 = _area(v, t).sum()
         try:
             with contextlib.redirect_stdout(sink):
                 v1, _, t1_, _ = smooth(v, bnd, t, np.ones((len(t), 1), int),
                                        {**_QUIET, "progress": bar.stage("smooth")}, _G["hfun"],
-                                       fixed=np.union1d(border.ravel(), _locate(v, fixed_pts)))
+                                       fixed=np.union1d(np.unique(bnd), _locate(v, fixed_pts)))
             if abs(_area(v1, t1_).sum() - a0) > 1e-6 * a0:
-                notes.append(f"patch {k}: smooth changed the area, patch kept as is")
+                notes.append(f"patch {k}: smooth changed the area, not kept")
             else:
                 v, t = v1, t1_
+                offer(v, t, "smooth")
         except ValueError as err:
             notes.append(f"patch {k}: smooth failed ({err})")
     t1 = time.time()
-    vc, tc = v, t
     if _G["do_smood"]:
-        if gh.any():
-            gnodes, gt, _ = _submesh(sub[gh])
-            v, t, _ = merge([(0, v, t), (1, vert[gnodes], gt)])
-        _, _, bnd = _submesh(t)
-        fixed = np.union1d(np.union1d(np.unique(bnd.ravel()), _locate(v, vert[np.unique(sub[gh])])),
-                           _locate(v, fixed_pts))
-        a1 = _area(v, t).sum()
+        vg, tg = with_ghost(v, t)
+        _, _, bnd = _submesh(tg)
+        fixed = np.union1d(np.union1d(np.unique(bnd.ravel()),
+                                      _locate(vg, vert[np.unique(sub[gh])]) if ghost is not None
+                                      else np.zeros(0, int)),
+                           _locate(vg, fixed_pts))
+        a1 = _area(vg, tg).sum()
         try:
             with contextlib.redirect_stdout(sink):
-                v2, _, t2_, _ = smood(v, bnd, t, np.ones((len(t), 1), int),
+                v2, _, t2_, _ = smood(vg, bnd, tg, np.ones((len(tg), 1), int),
                                       _smood_opts({"progress": bar.stage("smood")}), fixed=fixed)
             da = _area(v2, t2_).sum() / a1 - 1
             if abs(da) > 1e-6:
-                notes.append(f"patch {k}: smood changed the area by {da:.1e}, smooth result kept")
-            elif _quality(v2, t2_).min() < 0.5 * _quality(v, t).min():
-                notes.append(f"patch {k}: smood lowered the min quality, smooth result kept")
+                notes.append(f"patch {k}: smood changed the area by {da:.1e}, not kept")
             else:
-                gk = _tri_keys(vert, sub[gh])
-                k2 = _tri_keys(v2, t2_)
-                isg = np.isin(k2, gk)
-                if isg.sum() != len(gk) or len(np.unique(k2[isg])) != len(gk):
-                    notes.append(f"patch {k}: smood changed the ghost ring, smooth result kept")
-                else:
-                    vc, tc = v2, t2_[~isg]
+                isg = np.zeros(len(t2_), bool)
+                if ghost is not None:
+                    gk = _tri_keys(vert, sub[gh])
+                    k2 = _tri_keys(v2, t2_)
+                    isg = np.isin(k2, gk)
+                    if isg.sum() != len(gk) or len(np.unique(k2[isg])) != len(gk):
+                        notes.append(f"patch {k}: smood changed the ghost ring, not kept")
+                        isg = None
+                if isg is not None:
+                    offer(*_compact(v2, t2_[~isg]), "smood")
         except (ValueError, RuntimeError) as err:
             notes.append(f"patch {k}: smood failed ({str(err)[:120]})")
-    return k, vc, tc, (t1 - t0, time.time() - t1), notes
+    if best[3] != last:
+        notes.append(f"patch {k}: {best[3]} kept ({best[2][0]} defective triangles; {last} gave more "
+                     "or a lower quality)")
+    return k, best[0], best[1], (t1 - t0, time.time() - t1), notes
 
 
-def patch_pass(vert, tria, sel, workers, feedback, p0, p1, label):
+def _seam_job(args):
+    return _patch_job(args, remesh=True)
+
+
+def patch_pass(vert, tria, sel, workers, feedback, p0, p1, label, remesh=False):
     """Parallel smooth + smood on the selected triangles, one job per
-    node-connected patch, each with its own pinned ghost ring."""
+    node-connected patch, each with its own pinned ghost ring; with remesh,
+    each patch is triangulated again first (see :func:`_patch_job`)."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
     u, inv, cnt = np.unique(_edges(tria), axis=0, return_inverse=True, return_counts=True)
@@ -788,7 +1196,7 @@ def patch_pass(vert, tria, sel, workers, feedback, p0, p1, label):
         if len(pinch) == 0:
             break
         sel |= np.isin(tria, pinch).any(1)
-    inner = np.setdiff1d(np.arange(len(vert)), u[cnt == 1].ravel())
+    okey = u[cnt == 1, 0].astype(np.int64) * len(vert) + u[cnt == 1, 1]
     n, nv = len(tria), len(vert)
     ti = np.where(sel)[0]
     if len(ti) == 0:
@@ -816,10 +1224,19 @@ def patch_pass(vert, tria, sel, workers, feedback, p0, p1, label):
                 break
             ring = np.setdiff1d(np.union1d(ring, around(pinch)), g)
         sub = np.concatenate([g, ring])
-        jobs.append((k, tria[sub], np.r_[np.zeros(len(g), bool), np.ones(len(ring), bool)]))
+        oe, obs = np.zeros((0, 2), int), None
+        if remesh:
+            ge = np.unique(_edges(tria[g]), axis=0)
+            oe = ge[np.isin(ge[:, 0].astype(np.int64) * len(vert) + ge[:, 1], okey)]
+            near = np.zeros(n, bool)
+            near[sub] = True
+            near = _grow(tria, nv, near, 3)
+            near[g] = False
+            obs = vert[tria[near]]
+        jobs.append((k, tria[sub], np.r_[np.zeros(len(g), bool), np.ones(len(ring), bool)], oe, obs))
     jobs.sort(key=lambda j: -len(j[1]))
-    _G.update(vert=vert, inner=inner)
-    res = _run_pool(_patch_job, jobs, workers, feedback, p0, p1, label, weights=[len(j[1]) for j in jobs])
+    _G.update(vert=vert)
+    res = _run_pool(_seam_job if remesh else _patch_job, jobs, workers, feedback, p0, p1, label, weights=[len(j[1]) for j in jobs])
     keep = np.ones(len(tria), bool)
     keep[sel] = False
     v, t, _ = merge([(0, vert, tria[keep])] + [(k + 1, vv, tt) for k, vv, tt, _, _ in res])
@@ -875,6 +1292,7 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
                           f"{np.round(angles, 1).tolist()} deg, clearances {np.round(clears, 2).tolist()} h); "
                           "the repair pass will fix the triangles there.")
     _check(feedback)
+    rings = [np.asarray(r.coords) for g in getattr(res, "geoms", [res]) for r in [g.exterior, *g.interiors]]
     res, nsnap = snap_to_cuts(res, cuts, hfun)
     if nsnap:
         feedback.pushInfo(f"{nsnap} outline vertices within {SNAP:g} h of a cut moved onto it")
@@ -890,7 +1308,8 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
             return None
 
     _G.clear()
-    _G.update(hfun=hfun, fixed=fixed, cuts=cuts, kind=kind, do_smooth=do_smooth, do_smood=do_smood,
+    _G.update(rings=rings, hfun=hfun, fixed=fixed, cuts=cuts, kind=kind, do_smooth=do_smooth, do_smood=do_smood,
+              smalllink=smalllink, cmax=cmax,
               smood_opts=smood_opts, strip_smood_iter=int(strip_smood_iter))
     edges_x = np.concatenate([[-np.inf], cuts, [np.inf]])
     strip_est = {k: float(w[(x >= edges_x[k]) & (x < edges_x[k + 1])].sum()) for k, _ in jobs}
@@ -904,10 +1323,12 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
             for s in notes:
                 feedback.pushWarning(s)
 
-        results = _run_pool(_mesh_strip, jobs, workers, feedback, 10, 60, "Strips",
+        results = _run_pool(_mesh_strip, jobs, workers, feedback, 10, 57, "Strips",
                             weights=[strip_est[k] for k, _ in jobs], on_result=strip_done)
         vert, tria, _ = merge([(k, v, t) for k, v, t, _, _ in results])
+        feedback.setProgress(59)
         vert, tria, nsplit = fix_tjunctions(vert, tria, cuts)
+        feedback.setProgress(60)
         feedback.pushInfo(f"Strips merged in {time.time() - t1:.0f} s: {len(vert)} nodes, {len(tria)} triangles"
                           + (f", {nsplit} hanging interface nodes fixed" if nsplit else ""))
         if not (do_smooth or do_smood):
@@ -922,27 +1343,45 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
         near = np.argmin(dist, 1)
         sel = dist[np.arange(len(xc)), near] < np.minimum(np.minimum(band_width * size, band_wmax),
                                                           0.45 * gap[near])
+        seam = dist[np.arange(len(xc)), near] < np.minimum(SEAM * size, 0.45 * gap[near])
+        seam &= 2 * size < gap[near]
+        vert, tria, nb, notes = patch_pass(vert, tria, seam, workers, feedback, 60, 70, "Seam re-mesh", remesh=True)
+        for s in notes:
+            feedback.pushInfo(s)
+        feedback.pushInfo(f"Seams re-meshed: {nb} patches in {time.time() - t1:.0f} s, {len(tria)} triangles")
+        t1 = time.time()
+        xc = vert[tria].mean(1)[:, 0]
+        size = _size(vert, tria)
+        dist = np.abs(xc[:, None] - cuts[None])
+        near = np.argmin(dist, 1)
+        sel = dist[np.arange(len(xc)), near] < np.minimum(np.minimum(band_width * size, band_wmax),
+                                                          0.45 * gap[near])
         sel &= 2 * size < gap[near]
-        vert, tria, nb, notes = patch_pass(vert, tria, sel, workers, feedback, 60, 85, "Band pass")
+        vert, tria, nb, notes = patch_pass(vert, tria, sel, workers, feedback, 70, 85, "Band pass")
         for s in notes:
             feedback.pushInfo(s)
         feedback.pushInfo(f"Band pass around the cuts: {nb} bands in {time.time() - t1:.0f} s")
 
-        for it in range(int(repair_rounds)):
+        rounds = int(repair_rounds) + 1           # the last one re-meshes its patches
+        for it in range(rounds):
             bad = defects(vert, tria, smalllink, cmax=cmax, ortho_check=do_smood)
             if not bad.any():
                 break
             t1 = time.time()
-            p0 = 85 + 10 * it / repair_rounds
-            vert, tria, nb, notes = patch_pass(vert, tria, _grow(tria, len(vert), bad, 4 * 2 ** it), workers, feedback,
-                                               p0, p0 + 10 / repair_rounds, "Repair pass")
+            last = it == rounds - 1
+            p0 = 85 + 10 * it / rounds
+            vert, tria, nb, notes = patch_pass(vert, tria, _grow(tria, len(vert), bad, 8 if last else 4 * 2 ** it),
+                                               workers, feedback, p0, p0 + 10 / rounds,
+                                               "Re-mesh repair" if last else "Repair pass", remesh=last)
             for s in notes:
                 feedback.pushInfo(s)
-            feedback.pushInfo(f"Repair pass {it + 1}: {int(bad.sum())} defective triangles, {nb} patches "
-                              f"in {time.time() - t1:.0f} s")
-        bad = defects(vert, tria, smalllink, cmax=cmax, ortho_check=do_smood)
-        if bad.any():
-            feedback.pushWarning(f"{int(bad.sum())} triangles still below the quality/orthogonality limits")
+            feedback.pushInfo(f"{'Re-mesh repair' if last else f'Repair pass {it + 1}'}: {int(bad.sum())} "
+                              f"defective triangles, {nb} patches in {time.time() - t1:.0f} s")
+        nq, nc, ns = defect_counts(vert, tria, smalllink, cmax=cmax, ortho_check=do_smood)
+        if nq or nc or ns:
+            feedback.pushWarning(f"Left in the mesh: {nq} triangles with quality below 0.5"
+                                 + (f", {nc} links with |cos phi| above {cmax:g}, {ns} small flow links"
+                                    if do_smood else ""))
     finally:
         _G.clear()
     feedback.pushInfo(f"Parallel meshing done in {time.time() - t0:.0f} s: {len(vert)} nodes, {len(tria)} triangles")
