@@ -78,11 +78,12 @@ chain in the **Graphical Modeler**.
 parameters): above 1, the domain is cut into strips of about the same estimated
 number of triangles, meshed, smoothed and orthogonalised at the same time in
 separate Python processes, then merged; the cut interfaces are re-smoothed.
-−1 uses every available CPU core. It works on Windows, macOS and Linux and
+−1 (the default) uses every available CPU core; 1 is serial. It works on Windows, macOS and Linux and
 falls back to the serial mesher, with a message in the log, when no worker
 process can be started, when the domain is too small to split (each strip
 needs about 20 000 triangles) or, on Windows and macOS, when a custom Python size function (2c)
-cannot be sent to the worker processes. The mesh follows the same size
+cannot be sent to the worker processes. If a parallel run fails for any other
+reason, the error is logged and the mesh is made again in serial mode. The mesh follows the same size
 function as a serial run but is not node-for-node identical. The workers'
 own logs are not shown; the log reports each stage once it is done.
 
