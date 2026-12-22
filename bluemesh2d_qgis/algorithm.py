@@ -126,8 +126,9 @@ def _workers_param(alg):
     import os
     _num(alg, "WORKERS",
          "Parallel processes for meshing (1 = serial, -1 = all CPU cores; "
-         "the domain is split into strips meshed at the same time)",
-         1, -1, max(1, os.cpu_count() or 1), integer=True, advanced=True)
+         "the domain is split into strips meshed at the same time; falls "
+         "back to serial on error)",
+         -1, -1, max(1, os.cpu_count() or 1), integer=True, advanced=True)
 
 
 def _available_cpus():
@@ -138,13 +139,12 @@ def _available_cpus():
         return max(1, os.cpu_count() or 1)
 
 
-def _workers_kw(alg, parameters, context, target):
+def _workers_kw(alg, parameters, context, target, fb):
     """``{"workers": n}`` for the library call ``target``; {} when serial.
 
     -1 (all CPU cores) is resolved here, so it also works with a library
     release that predates it. Passed only above 1, so a bluemesh2d release
-    without the parallel mode still runs serial meshes; asking it for more
-    processes is a clear error instead of a TypeError.
+    without the parallel mode runs serial meshes, with a warning.
     """
     import inspect
 
@@ -154,11 +154,29 @@ def _workers_kw(alg, parameters, context, target):
     if n <= 1:
         return {}
     if "workers" not in inspect.signature(target).parameters:
-        raise QgsProcessingException(
-            "Parallel meshing needs a BlueMesh2D library with the 'workers' "
-            "option, which the installed one lacks. Set the parallel "
-            "processes to 1, or install a newer library.")
+        fb.pushWarning("The installed BlueMesh2D library has no parallel "
+                       "mode; meshing serially. Install a newer library to "
+                       "use it.")
+        return {}
     return {"workers": n}
+
+
+def _serial_fallback(fb, run, kw):
+    """``run(**kw)``; if a parallel run fails, warn and rerun it serially."""
+    if not kw:
+        return run()
+    try:
+        return run(**kw)
+    except (MeshCanceled, QgsProcessingException):
+        raise
+    except Exception as exc:
+        import traceback
+        if fb.isCanceled():
+            raise MeshCanceled()
+        fb.pushInfo(traceback.format_exc())
+        fb.pushWarning(f"Parallel meshing failed ({exc}); "
+                       "running again in serial mode.")
+        return run()
 
 
 def _num(alg, name, label, default, minv=-1e9, maxv=1e9, integer=False,
@@ -1447,7 +1465,7 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
                         fixed_points = reproject_node(
                             fixed_points, fixed_crs, utm_crs)
 
-            vert, tria = mesh_pslg(
+            vert, tria = _serial_fallback(fb, lambda **kw: mesh_pslg(
                 node, edge, hfuns,
                 kind=self._KIND_OPTS[self.parameterAsEnum(parameters, self.KIND, context)],
                 do_smooth=self.parameterAsBool(parameters, self.DO_SMOOTH, context),
@@ -1456,8 +1474,8 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
                 smood_recovery_merge=self.parameterAsBool(parameters, self.SMOOD_REC_MERGE, context),
                 smood_recovery_merge_from=self.parameterAsInt(parameters, self.SMOOD_REC_MERGE_FROM, context),
                 fixed_points=fixed_points,
-                feedback=fb,
-                **_workers_kw(self, parameters, context, mesh_pslg))
+                feedback=fb, **kw),
+                _workers_kw(self, parameters, context, mesh_pslg, fb))
             interp_idx = self.parameterAsEnum(parameters, self.INTERP_ORDER, context)
             export_ugrid(vert, tria, bathy.source(), utm_crs, out_path,
                          self._INTERP_VALS[interp_idx],
@@ -2172,11 +2190,14 @@ class GenerateMeshAlgorithm(_BaseAlg):
             smood_recovery_merge=self.parameterAsBool(parameters, self.SMOOD_REC_MERGE, context),
             smood_recovery_merge_from=self.parameterAsInt(parameters, self.SMOOD_REC_MERGE_FROM, context),
             interp_order=self._INTERP_VALS[interp_idx],
-            **_workers_kw(self, parameters, context, MeshConfig),
         )
+        wkw = _workers_kw(self, parameters, context, MeshConfig, fb)
 
         try:
-            result = generate_mesh(cfg, fb)
+            import dataclasses
+            result = _serial_fallback(
+                fb, lambda **kw: generate_mesh(dataclasses.replace(cfg, **kw), fb),
+                wkw)
         except MeshCanceled:
             raise QgsProcessingException("Canceled by user.")
         except QgsProcessingException:

@@ -315,3 +315,50 @@ def test_a_cut_along_the_coast_gives_a_clean_mesh(monkeypatch):
     assert par.defect_counts(v, t, 0.11, ortho_check=False) == (0, 0, 0)
     assert abs(par._area(v, t).sum() - par.pslg_polygon(node, edge).area) < 1e-3
     assert not any("Left in the mesh" in w for w in fb.warnings)
+
+
+def _lattice(n=10, h=100.0):
+    ij = [(i, j) for j in range(n + 1) for i in range(n + 1)]
+    v = np.array([(i * h + 0.5 * h * (j % 2), j * h * np.sqrt(3) / 2) for i, j in ij], float)
+    k = lambda i, j: j * (n + 1) + i
+    t = []
+    for j in range(n):
+        for i in range(n):
+            if j % 2 == 0:
+                t += [(k(i, j), k(i + 1, j), k(i, j + 1)), (k(i + 1, j), k(i + 1, j + 1), k(i, j + 1))]
+            else:
+                t += [(k(i, j), k(i + 1, j + 1), k(i, j + 1)), (k(i, j), k(i + 1, j), k(i + 1, j + 1))]
+    return v, np.array(t)
+
+
+def _outline(v, t):
+    from shapely.ops import unary_union
+    from shapely.geometry import LineString
+    u, c = np.unique(par._edges(t), axis=0, return_counts=True)
+    return unary_union([LineString(v[e]) for e in u[c == 1]])
+
+
+def test_polish_fixes_a_misplaced_node_and_keeps_outline_area_and_pinned_nodes():
+    v, t = _lattice()
+    a = 5 * 11 + 5                                    # interior node pushed next to its neighbour
+    v[a] += 0.8 * (v[a + 1] - v[a])
+    assert par.defects(v, t, 0.11, cmax=0.48).sum() > 0
+    pinned = [a + 11]
+    v2, t2, fixed, left = par.polish(v, t, 0.11, 0.48, pinned)
+    assert left == 0 and fixed > 0
+    assert not par.defects(v2, t2, 0.11, cmax=0.48).any()
+    assert par._area(v2, t2).sum() == pytest.approx(par._area(v, t).sum(), rel=1e-12)
+    assert _outline(v, t).hausdorff_distance(_outline(v2, t2)) < 1e-9
+    assert np.isclose(v2, v[pinned[0]]).all(1).any()
+    u, c = np.unique(par._edges(t2), axis=0, return_counts=True)
+    assert c.max() <= 2
+
+
+def test_polish_leaves_a_sharp_input_corner_alone():
+    # a 14 deg corner of the outline holds one triangle: nothing can raise its q
+    ang = np.radians(14.0)
+    v = np.array([(0, 0), (100 * np.cos(ang / 2), -100 * np.sin(ang / 2)), (100 * np.cos(ang / 2), 100 * np.sin(ang / 2))])
+    t = np.array([[0, 1, 2]])
+    v2, t2, fixed, left = par.polish(v, t, 0.11, 0.48)
+    assert (fixed, left) == (0, 1)
+    assert np.allclose(v2, v) and (t2 == t).all()

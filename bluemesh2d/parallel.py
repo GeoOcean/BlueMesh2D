@@ -1252,6 +1252,148 @@ def _grow(tria, nv, sel, rings):
     return sel
 
 
+# ----------------------------------------------------------------- polish ---
+
+_DIRS = np.array([(np.cos(x), np.sin(x)) for x in np.linspace(0, 2 * np.pi, 8, endpoint=False)])
+
+
+def _signed_area(v, t):
+    return np.cross(np.c_[v[t[:, 1]] - v[t[:, 0]], np.zeros(len(t))],
+                    np.c_[v[t[:, 2]] - v[t[:, 0]], np.zeros(len(t))])[:, 2]
+
+
+def _polish_moves(lv, lt, inner, free, slide, score, rounds=6):
+    """Pattern search on the free nodes (straight-coast nodes slide along the
+    coast): a move is kept if it lowers score and inverts no triangle."""
+    best = score(lv, lt, inner)
+    h = {a: np.mean(np.hypot(*(lv[lt[np.any(lt == a, 1)]].reshape(-1, 2) - lv[a]).T)) for a in free}
+    for _ in range(rounds if free else 0):
+        improved = False
+        for a in free:
+            for step in (0.3, 0.15, 0.07, 0.03):
+                for dv in ([slide[a], -slide[a]] if a in slide else _DIRS):
+                    old = lv[a].copy()
+                    lv[a] = old + step * h[a] * np.asarray(dv)
+                    s = score(lv, lt, inner) if (_signed_area(lv, lt) > 0).all() else (np.inf, 0.0)
+                    if s < best:
+                        best, improved = s, True
+                    else:
+                        lv[a] = old
+        if not improved:
+            break
+    return lv, best
+
+
+def polish(vert, tria, smalllink, cmax, pinned=None, ortho_check=True, feedback=None):
+    """Last local fix of the defective triangles (q < 0.5, |cos phi| > cmax,
+    small flow links), one at a time: the nodes around it move (pattern
+    search), after an optional flip or collapse of one of its edges; the best
+    option is kept only if it lowers (defective triangles, -min q) over the
+    region it changes. Outline nodes only slide along a straight outline and
+    pinned nodes stay, so the outline, the area and the fixed points are kept.
+    At most 3 tries per defective triangle found first, plus 10.
+    Returns vert, tria, the number of triangles fixed and of those left."""
+    pin = np.zeros(len(vert), bool)
+    if pinned is not None:
+        pin[np.asarray(pinned, int)] = True
+    v, t = vert.copy(), tria.copy()
+
+    def score(lv, lt, inner):
+        d = defects(lv, lt, smalllink, cmax=cmax, ortho_check=ortho_check)[inner]
+        return (int(d.sum()), -float(_quality(lv, lt[inner]).min()))
+
+    u, cnt = np.unique(_edges(t), axis=0, return_counts=True)
+    ob = u[cnt == 1]                              # the outline never changes here
+    bn = np.zeros(len(v), bool)
+    bn[ob.ravel()] = True
+    isbad = defects(v, t, smalllink, cmax=cmax, ortho_check=ortho_check)
+    tried, n0, jobs = set(), int(isbad.sum()), 0
+    while jobs < 3 * n0 + 10:
+        bad = np.where(isbad)[0]
+        keys = [tuple(np.round(np.sort(v[t[g]], 0).ravel(), 3)) for g in bad]
+        todo = [(g, k) for g, k in zip(bad, keys) if k not in tried]
+        if not todo:
+            break
+        g, k = todo[0]
+        tried.add(k)
+        jobs += 1
+        if feedback is not None:
+            _check(feedback)
+        flat = t.ravel()
+        order = np.argsort(flat, kind="stable")
+        ptr = np.searchsorted(flat[order], np.arange(len(v) + 1))
+
+        def ring(nodes):
+            return np.unique(np.concatenate([order[ptr[a]:ptr[a + 1]] for a in nodes]) // 3)
+        n1 = np.unique(t[ring(np.unique(t[g]))])
+        t3 = ring(np.unique(t[ring(np.unique(t[ring(n1)]))]))
+        t4 = ring(np.unique(t[t3]))               # scored on t3, whose edges are all inside t4
+        nodes, lt, lb = _submesh(t[t4])
+        lv = v[nodes].copy()
+        neg = _signed_area(lv, lt) < 0
+        lt[neg] = lt[neg][:, [0, 2, 1]]
+        inner = np.isin(t4, t3)
+        bkey = set(map(tuple, np.sort(lb, 1).tolist()))
+
+        def L(a):
+            return int(np.searchsorted(nodes, a))
+
+        def valid(nt):
+            if (_signed_area(lv, nt) <= 0).any():
+                return False
+            ue, ce = np.unique(_edges(nt), axis=0, return_counts=True)
+            return not (ce > 2).any() and set(map(tuple, ue[ce == 1].tolist())) == bkey
+        slide = {}
+        for a in n1:
+            if bn[a] and not pin[a]:
+                nb = ob[(ob == a).any(1)].ravel()
+                nb = nb[nb != a]
+                if len(nb) == 2:
+                    d1, d2 = v[a] - v[nb[0]], v[nb[1]] - v[a]
+                    if abs(d1[0] * d2[1] - d1[1] * d2[0]) <= 1e-9 * np.hypot(*d1) * np.hypot(*d2) and d1 @ d2 > 0:
+                        slide[L(a)] = d2 / np.hypot(*d2)
+        free = [a for a in n1 if not pin[a] and (not bn[a] or L(a) in slide)]
+        rows = np.arange(len(lt))
+        options = [(lt, rows, [L(a) for a in free])]
+        tri = t[g]
+        for i in range(3):
+            a, b = tri[i], tri[(i + 1) % 3]
+            for x, y in ((a, b), (b, a)):                  # collapse x into y
+                if not (pin[x] or bn[x]):
+                    nt = lt.copy()
+                    nt[nt == L(x)] = L(y)
+                    keep = (nt[:, 0] != nt[:, 1]) & (nt[:, 1] != nt[:, 2]) & (nt[:, 0] != nt[:, 2])
+                    if valid(nt[keep]):
+                        options.append((nt[keep], rows[keep], [L(c) for c in free if c != x]))
+            ta = np.where((lt == L(a)).any(1) & (lt == L(b)).any(1))[0]
+            if len(ta) == 2:                               # flip a-b
+                c1, c2 = (int(np.setdiff1d(lt[j], [L(a), L(b)])[0]) for j in ta)
+                r0 = list(lt[ta[0]])
+                fwd = r0[(r0.index(L(a)) + 1) % 3] == L(b)
+                nt = lt.copy()
+                nt[ta[0]], nt[ta[1]] = ([L(a), c2, c1], [L(b), c1, c2]) if fwd else ([L(a), c1, c2], [L(b), c2, c1])
+                if valid(nt):
+                    options.append((nt, rows, [L(c) for c in free]))
+        best = (score(lv, lt, inner), None, None, None)
+        for nt, rw, fr in options:
+            v2, s = _polish_moves(lv.copy(), nt, inner[rw], fr, slide, score)
+            if s < best[0]:
+                best = (s, nt, v2, rw)
+        if best[1] is not None:
+            _, nt, v2, rw = best
+            st = isbad[t4][rw]                     # the outer ring t4 - t3 is unchanged
+            st[inner[rw]] = defects(v2, nt, smalllink, cmax=cmax, ortho_check=ortho_check)[inner[rw]]
+            v[nodes] = v2
+            keep = np.ones(len(t), bool)
+            keep[t4] = False
+            t = np.vstack([t[keep], nodes[nt]])
+            isbad = np.r_[isbad[keep], st]
+            tried.clear()
+    v, t = _compact(v, t)
+    left = int(defects(v, t, smalllink, cmax=cmax, ortho_check=ortho_check).sum())
+    return v, t, max(0, n0 - left), left
+
+
 # ------------------------------------------------------------------- main ---
 
 def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=True, do_smood=False,
@@ -1377,6 +1519,11 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
                 feedback.pushInfo(s)
             feedback.pushInfo(f"{'Re-mesh repair' if last else f'Repair pass {it + 1}'}: {int(bad.sum())} "
                               f"defective triangles, {nb} patches in {time.time() - t1:.0f} s")
+        if defects(vert, tria, smalllink, cmax=cmax, ortho_check=do_smood).any():
+            t1 = time.time()
+            vert, tria, nfix, nleft = polish(vert, tria, smalllink, cmax, _locate(vert, fixed), do_smood, feedback)
+            feedback.pushInfo(f"Polish: {nfix} defective triangles fixed, {nleft} left, in {time.time() - t1:.0f} s")
+        feedback.setProgress(99)
         nq, nc, ns = defect_counts(vert, tria, smalllink, cmax=cmax, ortho_check=do_smood)
         if nq or nc or ns:
             feedback.pushWarning(f"Left in the mesh: {nq} triangles with quality below 0.5"

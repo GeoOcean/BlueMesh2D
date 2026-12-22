@@ -21,12 +21,14 @@ homepage=https://github.com/GeoOcean/BlueMesh2D/tree/develop/bluemesh2d_qgis
 changelog=
     0.3.0
     - Stage 4 / all-in-one: new advanced option "Parallel processes" (default
-      1 = serial, -1 = all CPU cores). The domain is split into strips of
+      -1 = all CPU cores, 1 = serial). The domain is split into strips of
       equal estimated size, meshed, smoothed and orthogonalised at the same
       time, then the strip interfaces are re-smoothed. Works on Windows, macOS
       and Linux; falls back to the serial mesher (with a message) when no
       worker process can be started, the boundary is not made of closed
       rings or the mesh is too small to split.
+      If a parallel run fails, the error is logged and the mesh is made
+      again in serial mode.
     - The progress bar now advances during refinement, smoothing and smood
       orthogonalisation instead of jumping between them, in serial and
       parallel runs. In parallel runs Cancel is honoured within half a second.
