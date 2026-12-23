@@ -178,6 +178,9 @@ def _serial_fallback(fb, run, kw):
         raise
     except Exception as exc:
         import traceback
+        if type(exc).__name__ == "MeshCriteriaError":
+            # a serial run would not be held to other criteria: report it
+            raise QgsProcessingException(str(exc))
         if fb.isCanceled():
             raise MeshCanceled()
         fb.pushInfo(traceback.format_exc())
@@ -1472,6 +1475,21 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
                         fixed_points = reproject_node(
                             fixed_points, fixed_crs, utm_crs)
 
+            crit = {}
+            if self.parameterAsBool(parameters, self.DO_SMOOD, context):
+                try:
+                    from bluemesh2d.meshgen import geographic_criteria
+                    sopts, final = geographic_criteria(
+                        utm_crs, pyproj.CRS.from_wkt(bathy.crs().toWkt()))
+                    crit = {"smood_opts": sopts, "final_check": final}
+                    if final is not None:
+                        fb.pushInfo("The mesh is written in geographic coordinates: smood works to "
+                                    f"|cos phi| {sopts['orthogonality_threshold']:.2f} and small links "
+                                    f"{sopts['smalllink_threshold']:.3f}, and the result is checked on "
+                                    "the sphere as D-Flow FM does.")
+                except ImportError:
+                    fb.pushWarning("The installed bluemesh2d cannot check the orthogonality on the "
+                                   "sphere; update it (Plugins > BlueMesh2D > Check / install dependencies).")
             vert, tria = _serial_fallback(fb, lambda **kw: mesh_pslg(
                 node, edge, hfuns,
                 kind=self._KIND_OPTS[self.parameterAsEnum(parameters, self.KIND, context)],
@@ -1481,7 +1499,7 @@ class GenerateMeshFromBoundaryAlgorithm(_BaseAlg):
                 smood_recovery_merge=self.parameterAsBool(parameters, self.SMOOD_REC_MERGE, context),
                 smood_recovery_merge_from=self.parameterAsInt(parameters, self.SMOOD_REC_MERGE_FROM, context),
                 fixed_points=fixed_points,
-                feedback=fb, **kw),
+                feedback=fb, **crit, **kw),
                 _workers_kw(self, parameters, context, mesh_pslg, fb))
             interp_idx = self.parameterAsEnum(parameters, self.INTERP_ORDER, context)
             export_ugrid(vert, tria, bathy.source(), utm_crs, out_path,

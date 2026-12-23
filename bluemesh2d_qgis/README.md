@@ -85,9 +85,17 @@ falls back to the serial mesher, with a message in the log, when no worker
 process can be started, when the domain is too small to split (each strip
 needs about 20 000 triangles) or, on Windows and macOS, when a custom Python size function (2c)
 cannot be sent to the worker processes. If a parallel run fails for any other
-reason, the error is logged and the mesh is made again in serial mode. The mesh follows the same size
+reason, the error is logged and the mesh is made again in serial mode, except
+when the mesh breaks the smood criteria (see below). The number of processes is capped
+so that they fit in 80% of the free memory. The mesh follows the same size
 function as a serial run but is not node-for-node identical. The workers'
 own logs are not shown; the log reports each stage once it is done.
+
+With smood on, no mesh is returned if any flow link has |cos φ| above the
+orthogonality threshold or is a small link: the algorithm stops with an error.
+When the bathy raster is in lon/lat, D-Flow FM checks these criteria on the
+sphere; smood then aims at stricter targets (0.45 and 1.17 × the small-link
+threshold) in UTM and the result is checked on the sphere at the true limits.
 
 Every step is its own numbered folder under **BlueMesh2D** (`1 - Extract water
 polygon`, `2 - Build element-size raster (hfun)` with 2a/2b/2c inside, `3 -
