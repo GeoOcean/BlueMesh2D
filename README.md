@@ -100,7 +100,8 @@ default) runs the unchanged serial pipeline.
 ```python
 from bluemesh2d.meshgen import mesh_pslg
 
-# workers=-1 uses every CPU core available to the process
+# workers=-1: automatic, serial for small meshes, otherwise strips meshed on
+# up to every CPU core available to the process (fewer if memory is short)
 vert, tria = mesh_pslg(node, edge, hfun, do_smooth=True, do_smood=True, workers=-1)
 ```
 

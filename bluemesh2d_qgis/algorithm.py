@@ -125,9 +125,9 @@ def _check_smood_deps(do_smood):
 def _workers_param(alg):
     import os
     _num(alg, "WORKERS",
-         "Parallel processes for meshing (1 = serial, -1 = all CPU cores; "
-         "the domain is split into strips meshed at the same time; falls "
-         "back to serial on error)",
+         "Parallel processes for meshing (-1 = automatic: serial for small "
+         "meshes, else up to all CPU cores; 1 = serial; the domain is split "
+         "into strips meshed at the same time; falls back to serial on error)",
          -1, -1, max(1, os.cpu_count() or 1), integer=True, advanced=True)
 
 
@@ -142,14 +142,21 @@ def _available_cpus():
 def _workers_kw(alg, parameters, context, target, fb):
     """``{"workers": n}`` for the library call ``target``; {} when serial.
 
-    -1 (all CPU cores) is resolved here, so it also works with a library
-    release that predates it. Passed only above 1, so a bluemesh2d release
-    without the parallel mode runs serial meshes, with a warning.
+    -1 is passed on to a library with the automatic mode; for an older one
+    it is resolved here to all CPU cores. Other values are passed only above
+    1, so a bluemesh2d release without the parallel mode runs serial meshes,
+    with a warning.
     """
     import inspect
 
     n = alg.parameterAsInt(parameters, alg.WORKERS, context)
     if n == -1:
+        try:
+            from bluemesh2d.parallel import auto_strips  # noqa: F401
+            if "workers" in inspect.signature(target).parameters:
+                return {"workers": -1}
+        except ImportError:
+            pass
         n = _available_cpus()
     if n <= 1:
         return {}

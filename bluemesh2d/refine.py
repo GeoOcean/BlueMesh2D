@@ -822,6 +822,15 @@ def cdtref2(vert, conn, tria, tnum, node, PSLG, part, opts, hfun, harg, iter):
             ref1[:] = False
 
         new2 = new2[keep, :]
+        # a split point already dropped by deltri (outside the domain) would be
+        # proposed again forever when the boundary edges cannot be split
+        free = np.ones(vert.shape[0], dtype=bool)
+        free[tria[:, 0:3].ravel()] = False
+        if new2.shape[0] and free.any():
+            from scipy.spatial import cKDTree
+            dist, _ = cKDTree(vert[free]).query(new2[:, 0:2])
+            tol = 1e-12 * np.maximum(1.0, np.abs(new2[:, 0:2]).max(axis=1))
+            new2 = new2[dist > tol, :]
         new1 = bal1[ref1, :]
         idx1 = np.arange(new1.shape[0]) + vert.shape[0]
         idx2 = np.arange(new2.shape[0]) + new1.shape[0] + vert.shape[0]
