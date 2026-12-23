@@ -362,3 +362,36 @@ def test_polish_leaves_a_sharp_input_corner_alone():
     v2, t2, fixed, left = par.polish(v, t, 0.11, 0.48)
     assert (fixed, left) == (0, 1)
     assert np.allclose(v2, v) and (t2 == t).all()
+
+
+def test_auto_strips_serial_for_small_meshes_and_strips_of_about_the_target_size():
+    from bluemesh2d.parallel import AUTO_MIN_TRI, AUTO_PROC_BYTES, AUTO_TRI_PER_STRIP, TRI_BYTES, auto_strips
+    assert auto_strips(AUTO_MIN_TRI - 1, 48) == 0
+    assert auto_strips(3.16e6, 1) == 0
+    assert auto_strips(3.16e6, 48) == round(3.16e6 / AUTO_TRI_PER_STRIP)
+    assert auto_strips(3.16e6, 8) == 8
+    assert auto_strips(AUTO_MIN_TRI, 48) == max(2, round(AUTO_MIN_TRI / AUTO_TRI_PER_STRIP))
+    est = 3.16e6
+    assert auto_strips(est, 48, avail_bytes=TRI_BYTES * est + 4.5 * AUTO_PROC_BYTES) == 4
+    assert auto_strips(est, 48, avail_bytes=TRI_BYTES * est) == 2
+
+
+def test_auto_mode_meshes_a_small_domain_serially():
+    from bluemesh2d.parallel import mesh_pslg_parallel
+    node = np.array([[0.0, 0.0], [1000.0, 0.0], [1000.0, 1000.0], [0.0, 1000.0]])
+    edge = np.array([[0, 1], [1, 2], [2, 3], [3, 0]])
+    msgs = []
+
+    class FB:
+        def pushInfo(self, s):
+            msgs.append(s)
+        pushWarning = pushInfo
+
+        def setProgress(self, p):
+            pass
+
+        def isCanceled(self):
+            return False
+
+    assert mesh_pslg_parallel(node, edge, lambda xy: np.full(len(xy), 5.0), 8, auto=True, feedback=FB()) is None
+    assert any("meshing serially" in m for m in msgs)

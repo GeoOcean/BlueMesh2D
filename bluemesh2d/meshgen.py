@@ -123,7 +123,11 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
         Feedback sink, see :func:`extract_water_polygon`.
     workers : int, optional
         Number of processes. ``1`` (default) runs the serial pipeline; ``-1``
-        uses all available CPU cores. Above 1, the domain is meshed in parallel strips (see
+        is automatic: serial for small meshes (below
+        :data:`bluemesh2d.parallel.AUTO_MIN_TRI` estimated triangles),
+        otherwise parallel with about one strip per
+        :data:`~bluemesh2d.parallel.AUTO_TRI_PER_STRIP` triangles, up to all
+        available CPU cores and the free memory. Above 1, the domain is meshed in parallel strips (see
         :mod:`bluemesh2d.parallel`); when no worker process can be started,
         the size function cannot be sent to spawned workers, the boundary is
         not made of closed rings or the mesh is too small to split, it falls
@@ -176,6 +180,7 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
         smood_opts["recovery_merge_from_iter"] = int(smood_recovery_merge_from)
 
     from bluemesh2d.parallel import resolve_workers
+    auto = int(workers or 1) == -1
     workers = resolve_workers(workers)
     if workers > 1:
         from bluemesh2d.parallel import mesh_pslg_parallel, parallel_available
@@ -189,7 +194,7 @@ def mesh_pslg(node, edge, hfuns, kind="delaunay", do_smooth=True,
         else:
             out = mesh_pslg_parallel(node, edge, hfuns, int(workers), kind=kind, do_smooth=do_smooth,
                                      do_smood=do_smood, smood_opts=smood_opts, fixed_points=fixed_points,
-                                     feedback=feedback)
+                                     feedback=feedback, auto=auto)
             if out is not None:
                 vert, tria = out
                 if fixed_points is not None:

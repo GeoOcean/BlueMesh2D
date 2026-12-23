@@ -38,6 +38,11 @@ MIN_CROSS = 40.0          # deg, > acos(0.8): refine treats sharper junctions as
 SNAP_MIN_ANGLE = 20.0     # deg, snap/drop may not leave a sharper corner between the cut and the outline (refine loops on ~2 deg)
 SNAP_FORCE = 0.1          # x h, an outline vertex this close to a cut is always snapped onto it
 MIN_TRI_PER_STRIP = 20000
+# workers=-1 (auto): serial below AUTO_MIN_TRI estimated triangles, else strips of about AUTO_TRI_PER_STRIP
+AUTO_MIN_TRI = 300_000
+AUTO_TRI_PER_STRIP = 100_000
+AUTO_PROC_BYTES = 0.5e9   # memory per worker process besides its strip (Python, libraries, size function)
+TRI_BYTES = 1000.0        # memory per triangle while meshing (same estimate as the size warning)
 # time shares inside a strip (Elkut, 3.1 M triangles in 24 strips, one smood cycle)
 STRIP_WEIGHTS = {"refine": 0.32, "smooth": 0.41, "smood": 0.27}
 _QUIET = {"disp": np.inf}
@@ -138,6 +143,20 @@ def resolve_workers(workers):
         return available_cpus()
     if n < -1:
         raise ValueError(f"workers must be -1 (all cores) or a positive number, not {n}")
+    return n
+
+
+def auto_strips(est, workers, avail_bytes=None):
+    """Strips for ``workers=-1`` (auto) from the estimated triangle count.
+
+    0 (serial) below :data:`AUTO_MIN_TRI`; otherwise about one strip per
+    :data:`AUTO_TRI_PER_STRIP` triangles, at most ``workers``, and no more
+    processes than the free memory holds (``avail_bytes``, unknown: no cap)."""
+    if est < AUTO_MIN_TRI or workers < 2:
+        return 0
+    n = min(int(workers), max(2, int(round(est / AUTO_TRI_PER_STRIP))))
+    if avail_bytes is not None:
+        n = min(n, max(2, int((avail_bytes - TRI_BYTES * est) // AUTO_PROC_BYTES)))
     return n
 
 
@@ -1397,13 +1416,15 @@ def polish(vert, tria, smalllink, cmax, pinned=None, ortho_check=True, feedback=
 # ------------------------------------------------------------------- main ---
 
 def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=True, do_smood=False,
-                       smood_opts=None, fixed_points=None, feedback=None, n_strips=None,
+                       smood_opts=None, fixed_points=None, feedback=None, n_strips=None, auto=False,
                        band_width=20.0, band_wmax=2000.0, repair_rounds=3, strip_smood_iter=1):
     """Mesh a PSLG of closed rings in parallel strips (see module docstring).
 
     Returns ``(vert, tria)``, or ``None`` when the input does not suit the
     parallel mode (PSLG with open or branching constraints, or too few
     estimated triangles for two strips): the caller then meshes serially.
+    With ``auto``, the strip count comes from :func:`auto_strips` (serial
+    below :data:`AUTO_MIN_TRI` triangles).
     """
     import shapely
     from .feedback import _NullFeedback
@@ -1420,7 +1441,15 @@ def mesh_pslg_parallel(node, edge, hfun, workers, kind="delaunay", do_smooth=Tru
         return None
     x, w = triangle_density(res, hfun)
     est = float(w.sum())
-    n = int(n_strips or workers)
+    if auto and not n_strips:
+        from .feedback import _available_ram_bytes
+        n = auto_strips(est, workers, _available_ram_bytes())
+        if n < 2:
+            feedback.pushInfo(f"About {est:.0f} triangles expected, below {AUTO_MIN_TRI} where parallel meshing "
+                              "gains little: meshing serially (set the processes above 1 to force it).")
+            return None
+    else:
+        n = int(n_strips or workers)
     n = min(n, int(est // MIN_TRI_PER_STRIP))
     if n < 2:
         feedback.pushInfo(f"About {est:.0f} triangles expected: too few to split, meshing serially.")
