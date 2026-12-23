@@ -39,7 +39,7 @@ SNAP_MIN_ANGLE = 20.0     # deg, snap/drop may not leave a sharper corner betwee
 SNAP_FORCE = 0.1          # x h, an outline vertex this close to a cut is always snapped onto it
 MIN_TRI_PER_STRIP = 20000
 # workers=-1 (auto): serial below AUTO_MIN_TRI estimated triangles, else strips of about AUTO_TRI_PER_STRIP
-AUTO_MIN_TRI = 300_000
+AUTO_MIN_TRI = 100_000
 AUTO_TRI_PER_STRIP = 100_000
 AUTO_PROC_BYTES = 0.5e9   # memory per worker process besides its strip (Python, libraries, size function)
 TRI_BYTES = 1000.0        # memory per triangle while meshing (same estimate as the size warning)
@@ -51,6 +51,13 @@ _PY_NAME = re.compile(r"^python(\d+(\.\d+)?)?w?(\.exe)?$", re.IGNORECASE)
 _SPAWN_EXE = {}
 _PROG = None              # worker side: shared array of per-job fractions done
 _SLOT = 0                 # worker side: this job's index in _PROG
+# memory of a worker process (private, measured on Linux: peak ~2.8 kB per
+# triangle of its job); a spawned worker (Windows, macOS) also loads Python
+# and the libraries and gets its own copy of the shared data (size function)
+WORKER_TRI_BYTES = 4000.0
+WORKER_FORK_BYTES = 0.15e9
+WORKER_SPAWN_BYTES = 0.4e9
+MEM_USE = 0.8             # share of the available memory the workers may take
 POLL = 0.5                # s, how often the parent refreshes progress and checks cancel
 
 
@@ -698,6 +705,43 @@ def _worker_init(g=None, prog=None):
         pass
 
 
+def _death_reason(code):
+    """Plain-language cause of a worker's exit code (negative: killed by that signal)."""
+    if code == -9:
+        return ("was killed by the system (SIGKILL), most likely for lack of memory. "
+                "Use fewer parallel processes, or 1 (serial)")
+    if code == -11 or code == 3221225477:              # SIGSEGV / Windows 0xC0000005
+        return ("crashed (memory access violation) inside a compiled library, not for lack of memory. "
+                "Please report it; 1 (serial) avoids it")
+    if code in (3221225725, 3221226505):               # Windows stack overflow / buffer overrun
+        return f"crashed (exit code {code:#x}). Please report it; 1 (serial) avoids it"
+    return f"stopped unexpectedly (exit code {code}). Use fewer parallel processes, or 1 (serial)"
+
+
+def _pool_size(workers, weights, ctx, feedback, label, avail=None):
+    """Processes to run at once: at most `workers`, and as many as the free
+    memory holds (MEM_USE of it), each sized for the largest job."""
+    from .feedback import _available_ram_bytes
+    n = max(1, min(int(workers), len(weights)))
+    avail = _available_ram_bytes() if avail is None else avail
+    if avail is None or n == 1:
+        return n
+    if ctx.get_start_method() == "fork":
+        per = WORKER_FORK_BYTES
+    else:
+        try:
+            per = WORKER_SPAWN_BYTES + len(pickle.dumps(dict(_G)))
+        except Exception:
+            per = WORKER_SPAWN_BYTES
+    per += WORKER_TRI_BYTES * float(max(weights))
+    fit = int(MEM_USE * avail // per)
+    if fit < n:
+        feedback.pushWarning(f"{label}: {avail / 1e9:.1f} GB of free memory hold {max(fit, 1)} processes at a time "
+                             f"(about {per / 1e9:.2f} GB each) instead of {n}.")
+        n = max(fit, 1)
+    return n
+
+
 def _run_pool(func, jobs, workers, feedback, p0, p1, label, weights=None, on_result=None):
     """Map func over jobs in a worker pool, reporting progress between p0 and
     p1 and stopping (pool terminated) if the run is canceled. The workers get
@@ -712,7 +756,9 @@ def _run_pool(func, jobs, workers, feedback, p0, p1, label, weights=None, on_res
     prog = ctx.RawArray("d", max(len(jobs), 1))
     bar = _StageProgress(feedback, p0, p1, {"all": 1.0})
     on_all = bar.stage("all")
-    with ctx.Pool(min(workers, max(len(jobs), 1)), initializer=_worker_init,
+    nproc = _pool_size(workers, [1.0] * max(len(jobs), 1) if weights is None else list(weights) or [1.0],
+                       ctx, feedback, label)
+    with ctx.Pool(nproc, initializer=_worker_init,
                   initargs=(dict(_G), prog)) as pool:
         it = pool.imap_unordered(functools.partial(_tracked, func), list(enumerate(jobs)), chunksize=1)
         procs = list(getattr(pool, "_pool", []))     # a worker that dies takes its job with it: never wait on it
@@ -727,8 +773,7 @@ def _run_pool(func, jobs, workers, feedback, p0, p1, label, weights=None, on_res
             _check(feedback)
             dead = [p.exitcode for p in procs if p.exitcode is not None]
             if dead and len(out) < len(jobs):
-                raise RuntimeError(f"{label}: a worker process stopped unexpectedly (exit code {dead[0]}), "
-                                   "most likely out of memory. Use fewer parallel processes, or 1 (serial).")
+                raise RuntimeError(f"{label}: a worker process {_death_reason(dead[0])}.")
     feedback.pushInfo(f"{label}: {len(jobs)} jobs done")
     return out
 
@@ -921,6 +966,28 @@ def _split_long(path, hfun):
     return np.vstack(out)
 
 
+def _check_pslg(node, edge, tol=1e-9):
+    """Raise ValueError if the PSLG has (nearly) duplicate nodes or edges that
+    cross or overlap: the triangle library does not check its input and
+    crashes the process (segmentation fault) on them."""
+    import shapely
+    from scipy.spatial import cKDTree
+    node, edge = np.asarray(node, float), np.asarray(edge, np.int64)
+    scale = max(1.0, float(np.abs(node).max())) if len(node) else 1.0
+    if cKDTree(node).query_pairs(tol * scale):
+        raise ValueError("outline with duplicate vertices")
+    ls = shapely.linestrings(node[edge])
+    a, b = shapely.STRtree(ls).query(ls, predicate="intersects")
+    m = a < b
+    a, b = a[m], b[m]
+    share = (edge[a, 0] == edge[b, 0]) | (edge[a, 0] == edge[b, 1]) | (edge[a, 1] == edge[b, 0]) | \
+        (edge[a, 1] == edge[b, 1])
+    if np.any(~share):
+        raise ValueError("outline edges cross or touch")
+    if np.any(shapely.get_type_id(shapely.intersection(ls[a], ls[b])) != 0):
+        raise ValueError("outline edges overlap")
+
+
 def _remesh(v, t, bnd, outline, keep, hfun, obstacles=None):
     """Triangulate the patch again inside its border. The patch's pieces of
     the domain outline are replaced by the input outline between the same end
@@ -1067,6 +1134,7 @@ def _remesh(v, t, bnd, outline, keep, hfun, obstacles=None):
         use = ok
         pv, pe, area = build(use)
     restored = len(use)
+    _check_pslg(pv, pe)
     with contextlib.redirect_stdout(io.StringIO()):
         vert, etri, tria, tnum = refine(pv, pe, [np.arange(len(pe))],
                                         {"kind": _G["kind"], "ref1": "preserve", **_QUIET}, hfun)

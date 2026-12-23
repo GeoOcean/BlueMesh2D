@@ -119,6 +119,18 @@ the *Parallel processes* advanced option of the QGIS mesh algorithms.
   too small to split (each strip needs about 20 000 triangles).
 - The result follows the same size function as a serial run but is not
   node-for-node identical to it.
+- The number of processes is also capped so that they fit in 80% of the free
+  memory. A dead worker is reported with its cause (killed by the system for
+  lack of memory, or a crash inside a compiled library).
+
+With smood on, `mesh_pslg` checks the final mesh (serial or parallel) and raises
+`MeshCriteriaError` instead of returning it if any flow link has |cos φ| above
+the orthogonality threshold or is a small link. Its `final_check` option sets
+the limits of that check and can make it run on the sphere (as D-Flow FM does
+for a lon/lat mesh); `geographic_criteria` builds both for a lon/lat output:
+smood then aims at stricter targets (0.45 and 1.17 × the small-link threshold)
+and the result is checked on the sphere at the true limits. `generate_mesh`
+and the QGIS algorithm use it automatically.
 
 #### Documentation
 

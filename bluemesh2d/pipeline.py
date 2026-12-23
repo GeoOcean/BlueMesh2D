@@ -85,8 +85,11 @@ from .mesh_file.ugrid import (  # noqa: F401
     read_ugrid_mesh,
 )
 from .meshgen import (  # noqa: F401
+    MeshCriteriaError,
     _locate_fixed,
     _warn_if_mesh_too_big,
+    check_smood_criteria,
+    geographic_criteria,
     mesh_pslg,
 )
 
@@ -287,6 +290,7 @@ def generate_mesh(config: MeshConfig, feedback=None) -> MeshResult:
         poly, hfuns, config.min_angle_deg, config.min_hole_vertices, feedback)
 
     feedback.setProgress(55)
+    sopts, final = geographic_criteria(utm_crs, raster_crs) if config.do_smood else ({}, None)
     vert, tria = mesh_pslg(node, edge, hfuns, kind=config.kind,
                            do_smooth=config.do_smooth,
                            do_smood=config.do_smood,
@@ -294,7 +298,7 @@ def generate_mesh(config: MeshConfig, feedback=None) -> MeshResult:
                            smood_recovery_merge=config.smood_recovery_merge,
                            smood_recovery_merge_from=config.smood_recovery_merge_from,
                            feedback=_SubProgress(feedback, 55, 88),
-                           workers=config.workers)
+                           workers=config.workers, smood_opts=sopts, final_check=final)
 
     feedback.setProgress(88)
     export_ugrid(vert, tria, config.raster_path, utm_crs,

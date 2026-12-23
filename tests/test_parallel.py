@@ -395,3 +395,40 @@ def test_auto_mode_meshes_a_small_domain_serially():
 
     assert mesh_pslg_parallel(node, edge, lambda xy: np.full(len(xy), 5.0), 8, auto=True, feedback=FB()) is None
     assert any("meshing serially" in m for m in msgs)
+
+
+def test_pool_size_fits_the_free_memory():
+    import multiprocessing as mp
+    from bluemesh2d import parallel as P
+
+    class FB:
+        msgs = []
+
+        def pushWarning(self, s):
+            self.msgs.append(s)
+    ctx = mp.get_context("spawn")
+    P._G.clear()
+    per = P.WORKER_SPAWN_BYTES + len(__import__("pickle").dumps({})) + P.WORKER_TRI_BYTES * 100_000
+    fb = FB()
+    assert P._pool_size(8, [100_000] * 10, ctx, fb, "Strips", avail=100e9) == 8 and not fb.msgs
+    n = P._pool_size(8, [100_000] * 10, ctx, fb, "Strips", avail=3 * per / P.MEM_USE + 1)
+    assert n == 3 and "hold 3 processes" in fb.msgs[-1]
+    assert P._pool_size(8, [100_000] * 10, ctx, fb, "Strips", avail=1e6) == 1
+
+
+def test_dead_worker_message_names_the_cause():
+    from bluemesh2d.parallel import _death_reason
+    assert "lack of memory" in _death_reason(-9)
+    assert "not for lack of memory" in _death_reason(-11)
+    assert "not for lack of memory" in _death_reason(3221225477)
+
+
+def test_check_pslg_rejects_what_crashes_triangle():
+    from bluemesh2d.parallel import _check_pslg
+    sq = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], float)
+    ring = np.array([[0, 1], [1, 2], [2, 3], [3, 0]])
+    _check_pslg(sq, ring)
+    with pytest.raises(ValueError, match="duplicate"):
+        _check_pslg(np.vstack([sq, [[1, 1]]]), np.array([[0, 1], [1, 4], [4, 3], [3, 0], [1, 2], [2, 3]]))
+    with pytest.raises(ValueError, match="cross"):
+        _check_pslg(sq, np.array([[0, 2], [2, 1], [1, 3], [3, 0]]))
