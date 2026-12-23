@@ -52,21 +52,6 @@ def _assert_valid_mesh(vert, tria):
     assert np.all(np.abs(areas) > 1e-12), "degenerate (zero-area) triangle present"
 
 
-def _max_abs_cosphi(vert, tria):
-    """Maximum ``|cos phi|`` of the dual-mesh flow links (planar geometry)."""
-    from bluemesh2d.ortho_merge.ortho_merge_iter import dual_criteria_on_fan_mesh
-
-    tria = np.asarray(tria, dtype=np.int64)[:, :3]
-    tri_origin_face_id = np.arange(tria.shape[0], dtype=np.int64)
-    quad_face_mask = np.zeros(tria.shape[0], dtype=bool)
-    _, max_c, _ = dual_criteria_on_fan_mesh(
-        np.asarray(vert, dtype=np.float64), tria,
-        tri_origin_face_id, quad_face_mask,
-        cosphi_threshold=0.49, removesmalllinkstrsh=0.11, jsferic=0,
-    )
-    return float(max_c)
-
-
 # --------------------------------------------------------------------------- #
 # Regression against stored golden output
 # --------------------------------------------------------------------------- #
@@ -144,10 +129,13 @@ def test_smood_preserves_node_count_and_moves_interior():
     assert moved.max() > 1e-6, "smood did not move any vertex"
 
 
-def test_smood_improves_orthogonality():
-    """smood lowers (or holds) the worst dual-mesh non-orthogonality."""
+def test_smood_meets_the_criteria():
+    """smood leaves no link above the orthogonality threshold and no small link.
+
+    It may raise max|cos phi| to clear small links, as long as it stays under
+    the threshold, so the value is not compared with the input mesh."""
+    from bluemesh2d.meshgen import check_smood_criteria
     result = case_smood_square()
-    before = _max_abs_cosphi(result["vert"], result["tria"])
-    after = _max_abs_cosphi(result["vert_smood"], result["tria_smood"])
-    assert after <= before + 1e-9, (
-        f"smood worsened orthogonality: max|cos phi| {before:.4f} -> {after:.4f}")
+    n_cos, n_small, max_cos, _ = check_smood_criteria(result["vert_smood"], result["tria_smood"])
+    assert (n_cos, n_small) == (0, 0), (
+        f"smood left {n_cos} links above 0.48 (max {max_cos:.4f}) and {n_small} small links")

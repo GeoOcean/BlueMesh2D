@@ -27,7 +27,8 @@ no windows open and nothing blocks on `plt.show`.
   The large `islands.msh` geometry is checked this way under the `slow` mark.
 - **smood** (flow orthogonalisation) — the `fixed` vertices stay put, the
   node numbering is preserved, interior nodes actually move, and the
-  worst-case dual-mesh non-orthogonality (`max|cos φ|`) does not get worse.
+  mesh meets the D-Flow FM criteria (no link with `|cos φ|` above 0.48, no
+  small link).
 
 ## Updating the golden references
 

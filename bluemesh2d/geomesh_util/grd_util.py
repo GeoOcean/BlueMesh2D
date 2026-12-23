@@ -524,9 +524,9 @@ def build_ugrid_arrays(NODE: np.ndarray, EDGE: np.ndarray) -> dict:
     """
     edges = calculate_edges(EDGE) + 1
     EDGE_S = np.sort(EDGE, axis=1)
-    EDGE_S = EDGE_S[EDGE_S[:, 2].argsort()]
-    EDGE_S = EDGE_S[EDGE_S[:, 1].argsort()]
-    face_node = np.array(EDGE_S[EDGE_S[:, 0].argsort()], dtype=np.int32)
+    # lexsort: one face order on every CPU (chained default argsorts are not stable)
+    EDGE_S = EDGE_S[np.lexsort((EDGE_S[:, 2], EDGE_S[:, 1], EDGE_S[:, 0]))]
+    face_node = np.array(EDGE_S, dtype=np.int32)
     edge_node = np.zeros([len(edges), 2], dtype="i4")
     edge_face = np.zeros([len(edges), 2], dtype=np.double)
     edge_x = np.zeros(len(edges))
