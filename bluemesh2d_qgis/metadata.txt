@@ -12,13 +12,30 @@ about=Wraps the BlueMesh2D meshing library as QGIS Processing algorithms: from a
     Each stage produces an ordinary QGIS layer, so every intermediate result can be inspected and hand-edited before the next step; an all-in-one algorithm is also available for a single-dialog run.
     Step-by-step tutorial (PDF): https://github.com/GeoOcean/BlueMesh2D/blob/develop/docs/Tuto_BlueMesh2D_Santander.pdf
     Dependencies need no manual setup. On first load the plugin detects what is missing and installs it in one click (Plugins ▸ BlueMesh2D ▸ Check / install dependencies). pip runs in QGIS's own interpreter; on Debian/Ubuntu system Python (PEP 668) the packages go into a plugin-managed virtual environment instead, leaving the system Python untouched. Installing bluemesh2d brings numpy, scipy, shapely, rasterio, matplotlib, netCDF4, xarray and triangle with it.
-version=0.2.9
+version=0.3.0
 author=Geomatics and Ocean Engineering Group
 email=faugeree@unican.es
 tracker=https://github.com/GeoOcean/BlueMesh2D/issues
 repository=https://github.com/GeoOcean/BlueMesh2D
 homepage=https://github.com/GeoOcean/BlueMesh2D/tree/develop/bluemesh2d_qgis
 changelog=
+    0.3.0
+    - "Parallel processes" -1 (the default) is now automatic: meshes under
+      about 100 000 expected triangles are made serially, larger ones in
+      strips of about 100 000 triangles, on at most every CPU core. The number
+      of processes is also capped so that they fit in 80% of the free memory.
+    - With smood on, no mesh is returned if any flow link has |cos phi| above
+      the orthogonality threshold or is a small link: the algorithm stops with
+      an error instead (no serial rerun). When the bathy raster is in lon/lat,
+      smood works to stricter targets (0.45 and 1.17 x the small-link
+      threshold) and the result is checked on the sphere, as D-Flow FM does.
+    - A dead worker process is reported with its cause (killed by the system
+      for lack of memory, or a crash inside a compiled library).
+    - Library fixes from bluemesh2d 0.2.7: no more endless refinement when
+      boundary edges are preserved, no crash when re-meshing a strip interface
+      whose outline touches itself, and the same mesh on every CPU (the face
+      order used by smood no longer depends on AVX-512).
+    - Requires bluemesh2d 0.2.7 or newer.
     0.2.9
     - Stage 4 / all-in-one: new advanced option "Parallel processes" (default
       -1 = all CPU cores, 1 = serial). The domain is split into strips of
@@ -126,7 +143,7 @@ changelog=
       UGRID NetCDF, plus an all-in-one algorithm.
 category=Analysis
 icon=icon.png
-external_deps=bluemesh2d>=0.2.5,pyproj,shapely>=2.0,netCDF4>=1.6.4,xarray>=2023.1,scipy>=1.10
+external_deps=bluemesh2d>=0.2.7,pyproj,shapely>=2.0,netCDF4>=1.6.4,xarray>=2023.1,scipy>=1.10
 experimental=False
 deprecated=False
 hasProcessingProvider=yes

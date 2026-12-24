@@ -29,7 +29,7 @@ import sysconfig
 # stage-2 and all-in-one algorithms pass unconditionally: an older library
 # raises TypeError on those keywords, so this floor is a hard requirement,
 # not a preference.
-MIN_VERSION = "0.2.5"
+MIN_VERSION = "0.2.7"
 
 # Queried to tell the user whether their bluemesh2d is the latest release.
 # Only ever contacted from the dependency dialog (never on plugin load), and
