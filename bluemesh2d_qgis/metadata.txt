@@ -23,7 +23,7 @@ changelog=
     - "Parallel processes" -1 (the default) is now automatic: meshes under
       about 100 000 expected triangles are made serially, larger ones in
       strips of about 100 000 triangles, on at most every CPU core. The number
-      of processes is also capped so that they fit in 80% of the free memory.
+      of processes is also capped so that they fit in 80 percent of the free memory.
     - With smood on, no mesh is returned if any flow link has |cos phi| above
       the orthogonality threshold or is a small link: the algorithm stops with
       an error instead (no serial rerun). When the bathy raster is in lon/lat,
